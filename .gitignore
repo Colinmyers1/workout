@@ -1,0 +1,15 @@
+node_modules
+.env
+.env.local
+.env*.local
+.next
+.output
+.eve
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+dist
+*.log
+*.tsbuildinfo
+.DS_Store

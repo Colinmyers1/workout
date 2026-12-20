@@ -1,0 +1,34 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": [
+    "db/**/*.ts",
+    "lib/**/*.ts",
+    "agent/**/*.ts",
+    "scripts/**/*.ts",
+    "tests/**/*.ts",
+    "vercel.ts",
+    "drizzle.config.ts",
+    "vitest.config.ts"
+  ],
+  "exclude": [
+    "apps/web",
+    "services",
+    "node_modules",
+    ".next",
+    ".output",
+    ".eve"
+  ]
+}
