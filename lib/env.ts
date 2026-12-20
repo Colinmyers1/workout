@@ -12,8 +12,25 @@ export function isProductionEnv(): boolean {
   );
 }
 
+/**
+ * True in production AND any hosted Vercel runtime (including Preview deployments).
+ */
+export function isHostedOrProductionEnv(): boolean {
+  return (
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL === "1" ||
+    Boolean(process.env.VERCEL_ENV?.trim())
+  );
+}
+
 export function isDevBypassAuthEnabled(): boolean {
-  return !isProductionEnv() && process.env.PATHFIT_DEV_BYPASS_AUTH === "1";
+  return !isHostedOrProductionEnv() && process.env.PATHFIT_DEV_BYPASS_AUTH === "1";
+}
+
+export function isDevEmailAuthEnabled(): boolean {
+  return (
+    !isHostedOrProductionEnv() && process.env.PATHFIT_ENABLE_DEV_EMAIL_AUTH === "1"
+  );
 }
 
 export function getAppBaseUrl(): string {

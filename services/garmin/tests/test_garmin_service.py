@@ -420,7 +420,7 @@ def test_sync_reauth_returns_401_needs_reauth(path: str) -> None:
         json=enc,
     )
     assert res.status_code == 401
-    assert res.json() == {"status": "needs_reauth", "error": "Token expired (401)"}
+    assert res.json() == {"status": "needs_reauth", "error": "Garmin authentication expired"}
 
 
 def test_upsert_tokens_raw_and_pre_encrypted() -> None:

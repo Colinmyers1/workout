@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ensureAppStateRow, getDb } from "../../../../../../db";
 import { appState, youtubeChannels } from "../../../../../../db/schema";
 import { getEasternDateString } from "../../../../../../lib/coaching-rules";
+import {
+  isValidYouTubeChannelId,
+  readJsonBodyWithLimit,
+} from "../../../../../../lib/security";
 import {
   deferToEvening,
   logManualActivity,
@@ -12,9 +15,16 @@ import {
 } from "../../../../../../lib/session-service";
 import { loadSerializedDashboard } from "@/lib/dashboard-loader";
 import { patchDemoState } from "@/lib/demo-store";
-import { isDemoFallbackAllowed, requireOwnerSession } from "@/lib/server-auth";
+import {
+  isDemoFallbackAllowed,
+  logServerError,
+  noStoreJson,
+  requireOwnerMutation,
+} from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
+
+const MAX_BODY_BYTES = 32 * 1024;
 
 const bucketSchema = z.enum([
   "strength",
@@ -28,8 +38,12 @@ const bucketSchema = z.enum([
 
 const patchStateSchema = z.object({
   rampModeEnabled: z.boolean().optional(),
-  markRestDay: z.union([z.boolean(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]).optional(),
-  deferToEvening: z.union([z.boolean(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)]).optional(),
+  markRestDay: z
+    .union([z.boolean(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)])
+    .optional(),
+  deferToEvening: z
+    .union([z.boolean(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)])
+    .optional(),
   logManualActivity: z
     .object({
       category: z.enum(["strength", "cardio", "mobility", "other"]),
@@ -42,13 +56,16 @@ const patchStateSchema = z.object({
     .optional(),
   toggleChannel: z
     .object({
-      id: z.string().min(1),
+      id: z.string().min(1).max(120),
       enabled: z.boolean(),
     })
     .optional(),
   addChannel: z
     .object({
-      channelId: z.string().trim().min(4).max(80),
+      channelId: z
+        .string()
+        .trim()
+        .refine(isValidYouTubeChannelId, "Invalid YouTube channel ID"),
       channelName: z.string().trim().min(2).max(120),
       defaultBucket: bucketSchema,
     })
@@ -56,24 +73,22 @@ const patchStateSchema = z.object({
 });
 
 export async function PATCH(request: Request) {
-  const owner = await requireOwnerSession(request.headers);
-  if (!owner) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireOwnerMutation(request);
+  if (!auth.authorized) {
+    return auth.response;
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
-
-  const parsed = patchStateSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Invalid state update", details: parsed.error.flatten() },
-      { status: 400 }
+  const bodyResult = await readJsonBodyWithLimit(request, MAX_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return noStoreJson(
+      { error: bodyResult.error },
+      { status: bodyResult.status }
     );
+  }
+
+  const parsed = patchStateSchema.safeParse(bodyResult.data);
+  if (!parsed.success) {
+    return noStoreJson({ error: "Invalid state update" }, { status: 400 });
   }
 
   const input = parsed.data;
@@ -94,7 +109,7 @@ export async function PATCH(request: Request) {
       ...input,
       logManualActivity: normalizedManual,
     });
-    return NextResponse.json(dashboard);
+    return noStoreJson(dashboard);
   }
 
   try {
@@ -164,10 +179,9 @@ export async function PATCH(request: Request) {
     }
 
     const dashboard = await loadSerializedDashboard();
-    return NextResponse.json(dashboard);
+    return noStoreJson(dashboard);
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to update state";
-    return NextResponse.json({ error: message }, { status: 500 });
+    logServerError("PATCH /api/state", err);
+    return noStoreJson({ error: "Failed to update state" }, { status: 500 });
   }
 }

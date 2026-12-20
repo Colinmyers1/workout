@@ -1,12 +1,22 @@
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getDb } from "../../../../../../../../db";
+import {
+  isValidSessionId,
+  readJsonBodyWithLimit,
+} from "../../../../../../../../lib/security";
 import { completeSessionWithDebrief } from "../../../../../../../../lib/session-service";
 import { serializeSession } from "@/lib/dashboard-loader";
 import { completeDemoSessionWithDebrief } from "@/lib/demo-store";
-import { isDemoFallbackAllowed, requireOwnerSession } from "@/lib/server-auth";
+import {
+  isDemoFallbackAllowed,
+  logServerError,
+  noStoreJson,
+  requireOwnerMutation,
+} from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
+
+const MAX_BODY_BYTES = 32 * 1024;
 
 const debriefSchema = z.object({
   rpe: z.number().int().min(1).max(10).nullable().optional(),
@@ -31,24 +41,27 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const owner = await requireOwnerSession(request.headers);
-  if (!owner) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireOwnerMutation(request);
+  if (!auth.authorized) {
+    return auth.response;
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  const { id } = await context.params;
+  if (!isValidSessionId(id)) {
+    return noStoreJson({ error: "Invalid session ID" }, { status: 400 });
   }
 
-  const parsed = debriefSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Invalid debrief payload", details: parsed.error.flatten() },
-      { status: 400 }
+  const bodyResult = await readJsonBodyWithLimit(request, MAX_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return noStoreJson(
+      { error: bodyResult.error },
+      { status: bodyResult.status }
     );
+  }
+
+  const parsed = debriefSchema.safeParse(bodyResult.data);
+  if (!parsed.success) {
+    return noStoreJson({ error: "Invalid debrief payload" }, { status: 400 });
   }
 
   const data = parsed.data;
@@ -66,8 +79,6 @@ export async function POST(
           }
         : null;
 
-  const { id } = await context.params;
-
   if (isDemoFallbackAllowed()) {
     const result = completeDemoSessionWithDebrief(id, {
       rpe: data.rpe ?? null,
@@ -75,9 +86,9 @@ export async function POST(
       benchmark,
     });
     if (!result) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      return noStoreJson({ error: "Session not found" }, { status: 404 });
     }
-    return NextResponse.json(result);
+    return noStoreJson(result);
   }
 
   try {
@@ -87,7 +98,7 @@ export async function POST(
       benchmark,
     });
 
-    return NextResponse.json({
+    return noStoreJson({
       ...result,
       session: serializeSession(result.session),
       appState: {
@@ -101,9 +112,14 @@ export async function POST(
       },
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to complete session debrief";
-    const status = message.toLowerCase().includes("not found") ? 404 : 500;
-    return NextResponse.json({ error: message }, { status });
+    const message = err instanceof Error ? err.message : "";
+    if (message.toLowerCase().includes("not found")) {
+      return noStoreJson({ error: "Session not found" }, { status: 404 });
+    }
+    logServerError("POST /api/sessions/[id]/debrief", err);
+    return noStoreJson(
+      { error: "Failed to save session debrief" },
+      { status: 500 }
+    );
   }
 }

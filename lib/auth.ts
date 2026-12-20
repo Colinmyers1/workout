@@ -10,7 +10,8 @@ import {
   getAllowedOwnerEmail,
   getInternalSecret,
   isDevBypassAuthEnabled,
-  isProductionEnv,
+  isDevEmailAuthEnabled,
+  isHostedOrProductionEnv,
 } from "./env";
 
 export interface OwnerSession {
@@ -19,17 +20,17 @@ export interface OwnerSession {
   name: string;
 }
 
+const MIN_AUTH_SECRET_LENGTH = 32;
+const MIN_INTERNAL_SECRET_LENGTH = 16;
+
 function assertAllowedOwnerEmail(email: string | null | undefined): void {
   const allowed = getAllowedOwnerEmail();
   const normalized = email?.trim().toLowerCase() ?? "";
 
   if (!allowed) {
-    if (isProductionEnv()) {
-      throw new APIError("FORBIDDEN", {
-        message: "ALLOWED_OWNER_EMAIL must be configured in production.",
-      });
-    }
-    return;
+    throw new APIError("FORBIDDEN", {
+      message: "ALLOWED_OWNER_EMAIL must be configured.",
+    });
   }
 
   if (!normalized || normalized !== allowed) {
@@ -40,19 +41,27 @@ function assertAllowedOwnerEmail(email: string | null | undefined): void {
 }
 
 function createAuthInstance() {
+  const hostedOrProd = isHostedOrProductionEnv();
+  const secret = process.env.BETTER_AUTH_SECRET?.trim();
+  if (hostedOrProd && (!secret || secret.length < MIN_AUTH_SECRET_LENGTH)) {
+    throw new Error(
+      `BETTER_AUTH_SECRET must be at least ${MIN_AUTH_SECRET_LENGTH} characters in hosted or production environments`
+    );
+  }
+
   const vercelClientId = process.env.VERCEL_CLIENT_ID?.trim();
   const vercelClientSecret = process.env.VERCEL_CLIENT_SECRET?.trim();
   const baseURL = process.env.BETTER_AUTH_URL?.trim() || undefined;
 
   return betterAuth({
     baseURL,
-    secret: process.env.BETTER_AUTH_SECRET?.trim() || undefined,
+    secret: secret || undefined,
     database: drizzleAdapter(getDb(), {
       provider: "pg",
       schema,
     }),
     emailAndPassword: {
-      enabled: process.env.PATHFIT_ENABLE_DEV_EMAIL_AUTH === "1",
+      enabled: isDevEmailAuthEnabled(),
     },
     ...(vercelClientId && vercelClientSecret
       ? {
@@ -70,11 +79,27 @@ function createAuthInstance() {
         maxAge: 300,
       },
     },
+    advanced: {
+      useSecureCookies: hostedOrProd,
+      defaultCookieAttributes: {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: hostedOrProd,
+      },
+    },
     databaseHooks: {
       user: {
         create: {
           before: async (userRecord) => {
             assertAllowedOwnerEmail(userRecord.email);
+            return { data: userRecord };
+          },
+        },
+        update: {
+          before: async (userRecord) => {
+            if (userRecord.email !== undefined) {
+              assertAllowedOwnerEmail(userRecord.email);
+            }
             return { data: userRecord };
           },
         },
@@ -125,19 +150,18 @@ export async function verifyOwnerSession(
   }
 
   try {
+    const allowed = getAllowedOwnerEmail();
+    if (!allowed) {
+      return null;
+    }
+
     const result = await getAuth().api.getSession({ headers });
     if (!result?.user?.email) {
       return null;
     }
 
-    const allowed = getAllowedOwnerEmail();
     const userEmail = result.user.email.trim().toLowerCase();
-
-    if (!allowed) {
-      if (isProductionEnv()) {
-        return null;
-      }
-    } else if (userEmail !== allowed) {
+    if (userEmail !== allowed) {
       return null;
     }
 
@@ -153,7 +177,7 @@ export async function verifyOwnerSession(
 
 export function isInternalSecretValid(request: Request): boolean {
   const expected = getInternalSecret();
-  if (!expected) {
+  if (!expected || expected.length < MIN_INTERNAL_SECRET_LENGTH) {
     return false;
   }
   const provided = request.headers.get("x-pathfit-internal-secret")?.trim();

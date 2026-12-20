@@ -39,10 +39,17 @@ interface YTPlayerInstance {
   destroy: () => void;
 }
 
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+function isSafeYouTubeId(id: string): boolean {
+  return YOUTUBE_VIDEO_ID_RE.test(id);
+}
+
 interface YTNamespace {
   Player: new (
     element: HTMLElement,
     options: {
+      host?: string;
       videoId: string;
       playerVars?: Record<string, number | string>;
       events?: {
@@ -220,7 +227,9 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
       const nextIdx = idx + 1;
       const nextVideo = currentStages[nextIdx].video;
       setActiveIndex(nextIdx);
-      playerRef.current?.loadVideoById(nextVideo.youtubeId);
+      if (isSafeYouTubeId(nextVideo.youtubeId)) {
+        playerRef.current?.loadVideoById(nextVideo.youtubeId);
+      }
     } else {
       setShowDebrief(true);
     }
@@ -231,12 +240,14 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
     if (showDebrief || stages.length === 0 || !mountRef.current) return;
     let cancelled = false;
     const firstVideoId = stages[activeIndexRef.current]?.video.youtubeId ?? stages[0].video.youtubeId;
+    if (!isSafeYouTubeId(firstVideoId)) return;
 
     void loadYouTubeIframeApi().then((YT) => {
       if (cancelled || !mountRef.current) return;
       if (playerRef.current) return;
 
       playerRef.current = new YT.Player(mountRef.current, {
+        host: "https://www.youtube-nocookie.com",
         videoId: firstVideoId,
         playerVars: {
           playsinline: 1,
@@ -287,7 +298,7 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
     if (!target) return;
     setActiveIndex(targetIndex);
     setStarted(true);
-    if (playerRef.current) {
+    if (playerRef.current && isSafeYouTubeId(target.video.youtubeId)) {
       playerRef.current.loadVideoById(target.video.youtubeId);
     }
   }
@@ -490,11 +501,11 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
                   <ChevronRight size={14} aria-hidden="true" />
                 </button>
 
-                {activeStage ? (
+                {activeStage && isSafeYouTubeId(activeStage.video.youtubeId) ? (
                   <a
                     href={`https://www.youtube.com/watch?v=${encodeURIComponent(activeStage.video.youtubeId)}`}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="btn btn-ghost btn-sm"
                     title="Open current video directly on YouTube"
                   >

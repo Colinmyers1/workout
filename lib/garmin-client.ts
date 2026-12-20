@@ -17,6 +17,7 @@ import {
 } from "./coaching-rules";
 import { decryptJson, encryptJson, type EncryptedPayload } from "./crypto";
 import { getGarminServiceUrl, getInternalSecret } from "./env";
+import { isSafeHttpUrl } from "./security";
 
 export interface GarminActivityInput {
   garminActivityId: string;
@@ -98,15 +99,40 @@ export async function getActiveMinutesForDate(
   return Math.round(totalSec / 60);
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_GARMIN_ACTIVITIES = 200;
+const MIN_INTERNAL_SECRET_LENGTH = 16;
+const GARMIN_FETCH_TIMEOUT_MS = 15_000;
+
 export async function ingestGarminPayload(
   db: PathFitDb,
   payload: GarminDailyPayload,
   options?: { now?: Date }
 ): Promise<GarminSyncResult> {
   const now = options?.now ?? new Date();
-  const state = await ensureAppStateRow(db);
   const todayEt = payload.localDate ?? getEasternDateString(now);
+  if (!ISO_DATE_RE.test(todayEt)) {
+    throw new Error("Invalid localDate format (expected YYYY-MM-DD)");
+  }
+
   const activities = payload.activities ?? [];
+  if (activities.length > MAX_GARMIN_ACTIVITIES) {
+    throw new Error(
+      `Garmin payload exceeds maximum of ${MAX_GARMIN_ACTIVITIES} activities`
+    );
+  }
+  for (const act of activities) {
+    if (!ISO_DATE_RE.test(act.localDate)) {
+      throw new Error("Invalid activity localDate format (expected YYYY-MM-DD)");
+    }
+  }
+
+  // Verify GCM authenticity before performing any database writes or replacing stored credentials.
+  if (payload.rotatedEncryptedTokens) {
+    decryptJson(payload.rotatedEncryptedTokens);
+  }
+
+  const state = await ensureAppStateRow(db);
 
   const targetDates = Array.from(
     new Set(activities.map((a) => a.localDate).filter(Boolean))
@@ -398,10 +424,38 @@ export async function syncGarminDaily(
 
   const localDate = options?.localDate ?? getEasternDateString(now);
 
+  if (!isSafeHttpUrl(baseUrl)) {
+    return {
+      status: "error",
+      mergedCount: 0,
+      insertedCount: 0,
+      skippedDuplicateCount: 0,
+      weeklyIntensityMins: state.weeklyIntensityMins,
+      weeklyStrengthCount: state.weeklyStrengthCount,
+      currentStreak: state.currentStreak,
+      error: "Invalid Garmin service URL",
+    };
+  }
+
+  const secret = getInternalSecret();
+  if (!secret || secret.length < MIN_INTERNAL_SECRET_LENGTH) {
+    return {
+      status: "error",
+      mergedCount: 0,
+      insertedCount: 0,
+      skippedDuplicateCount: 0,
+      weeklyIntensityMins: state.weeklyIntensityMins,
+      weeklyStrengthCount: state.weeklyStrengthCount,
+      currentStreak: state.currentStreak,
+      error: `PATHFIT_INTERNAL_SECRET must be at least ${MIN_INTERNAL_SECRET_LENGTH} characters`,
+    };
+  }
+
   try {
     const response = await fetch(new URL("/garmin/sync/daily", baseUrl), {
       method: "POST",
       headers: buildInternalHeaders(),
+      signal: AbortSignal.timeout(GARMIN_FETCH_TIMEOUT_MS),
       body: JSON.stringify({
         encryptedTokens: cred.encryptedTokens,
         iv: cred.iv,
@@ -477,10 +531,23 @@ export async function syncGarminBaseline(
     return { status: "unconfigured" };
   }
 
+  if (!isSafeHttpUrl(baseUrl)) {
+    return { status: "error", error: "Invalid Garmin service URL" };
+  }
+
+  const secret = getInternalSecret();
+  if (!secret || secret.length < MIN_INTERNAL_SECRET_LENGTH) {
+    return {
+      status: "error",
+      error: `PATHFIT_INTERNAL_SECRET must be at least ${MIN_INTERNAL_SECRET_LENGTH} characters`,
+    };
+  }
+
   try {
     const response = await fetch(new URL("/garmin/sync/baseline", baseUrl), {
       method: "POST",
       headers: buildInternalHeaders(),
+      signal: AbortSignal.timeout(GARMIN_FETCH_TIMEOUT_MS),
       body: JSON.stringify({
         encryptedTokens: cred.encryptedTokens,
         iv: cred.iv,

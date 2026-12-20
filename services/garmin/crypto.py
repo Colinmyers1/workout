@@ -23,6 +23,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 KEY_BYTES = 32
 IV_BYTES = 12
 AUTH_TAG_BYTES = 16
+MAX_CIPHERTEXT_BYTES = 65536
+_MAX_CIPHERTEXT_B64_CHARS = ((MAX_CIPHERTEXT_BYTES + 2) // 3) * 4
 _HEX_KEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -50,12 +52,16 @@ def parse_encryption_key(key_override: str | None = None) -> bytes:
         raise ValueError(
             f"GARMIN_TOKEN_ENCRYPTION_KEY must decode to {KEY_BYTES} bytes (got {len(key)})"
         )
+    if not any(key):
+        raise ValueError("GARMIN_TOKEN_ENCRYPTION_KEY must not be all zeros")
     return key
 
 
-def _decode_b64_strict(value: str, field_name: str) -> bytes:
+def _decode_b64_strict(value: str, field_name: str, *, max_chars: int | None = None) -> bytes:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field_name} must be a non-empty base64 string")
+    if max_chars is not None and len(value) > max_chars:
+        raise ValueError(f"{field_name} exceeds maximum allowed size")
     try:
         return base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -77,7 +83,7 @@ def encrypt_json(
     if iv_override is None:
         iv = os.urandom(IV_BYTES)
     elif isinstance(iv_override, str):
-        iv = _decode_b64_strict(iv_override, "iv")
+        iv = _decode_b64_strict(iv_override, "iv", max_chars=32)
     else:
         iv = bytes(iv_override)
 
@@ -130,9 +136,15 @@ def decrypt_json(
     iv_b64 = payload.get("iv")
     auth_tag_b64 = payload.get("authTag")
 
-    ciphertext = _decode_b64_strict(ciphertext_b64, "encryptedTokens")
-    iv = _decode_b64_strict(iv_b64, "iv")
-    auth_tag = _decode_b64_strict(auth_tag_b64, "authTag")
+    ciphertext = _decode_b64_strict(
+        ciphertext_b64, "encryptedTokens", max_chars=_MAX_CIPHERTEXT_B64_CHARS
+    )
+    if len(ciphertext) > MAX_CIPHERTEXT_BYTES:
+        raise ValueError(
+            f"Ciphertext exceeds maximum allowed size of {MAX_CIPHERTEXT_BYTES} bytes"
+        )
+    iv = _decode_b64_strict(iv_b64, "iv", max_chars=32)
+    auth_tag = _decode_b64_strict(auth_tag_b64, "authTag", max_chars=32)
 
     if len(iv) != IV_BYTES:
         raise ValueError(f"AES-256-GCM IV must be {IV_BYTES} bytes (got {len(iv)})")
@@ -150,10 +162,16 @@ def decrypt_json(
 
 
 def validate_encrypted_fields(encrypted_tokens: str, iv: str, auth_tag: str) -> None:
-    """Validate base64 encoding and GCM nonce/tag lengths without decrypting."""
-    _decode_b64_strict(encrypted_tokens, "encryptedTokens")
-    iv_bytes = _decode_b64_strict(iv, "iv")
-    tag_bytes = _decode_b64_strict(auth_tag, "authTag")
+    """Validate base64 encoding, size cap, and GCM nonce/tag lengths without decrypting."""
+    ciphertext = _decode_b64_strict(
+        encrypted_tokens, "encryptedTokens", max_chars=_MAX_CIPHERTEXT_B64_CHARS
+    )
+    if len(ciphertext) > MAX_CIPHERTEXT_BYTES:
+        raise ValueError(
+            f"Ciphertext exceeds maximum allowed size of {MAX_CIPHERTEXT_BYTES} bytes"
+        )
+    iv_bytes = _decode_b64_strict(iv, "iv", max_chars=32)
+    tag_bytes = _decode_b64_strict(auth_tag, "authTag", max_chars=32)
 
     if len(iv_bytes) != IV_BYTES:
         raise ValueError(f"AES-256-GCM IV must be {IV_BYTES} bytes (got {len(iv_bytes)})")

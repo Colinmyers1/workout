@@ -6,19 +6,23 @@ All endpoints except `/garmin/health` require `X-PathFit-Internal-Secret`.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import os
+import re
+from datetime import date
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from crypto import (
+    MAX_CIPHERTEXT_BYTES,
     decrypt_json,
     encrypt_json,
     encrypt_rotated_payload,
-    validate_encrypted_fields,
 )
 from db import CredentialStore, PostgresCredentialStore
 from garmin_adapter import (
@@ -28,22 +32,43 @@ from garmin_adapter import (
 )
 
 INTERNAL_SECRET_HEADER = "X-PathFit-Internal-Secret"
+MIN_INTERNAL_SECRET_LENGTH = 16
+MAX_B64_CIPHERTEXT_CHARS = 100_000
+MAX_B64_META_CHARS = 32
+MAX_EMAIL_CHARS = 320
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+SECURITY_HEADERS = {
+    "Cache-Control": "no-store, private, max-age=0",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
 
 
 class SyncRequest(BaseModel):
-    encryptedTokens: str
-    iv: str
-    authTag: str
-    garminEmail: str | None = None
-    localDate: str | None = None
+    encryptedTokens: str = Field(max_length=MAX_B64_CIPHERTEXT_CHARS)
+    iv: str = Field(max_length=MAX_B64_META_CHARS)
+    authTag: str = Field(max_length=MAX_B64_META_CHARS)
+    garminEmail: str | None = Field(default=None, max_length=MAX_EMAIL_CHARS)
+    localDate: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @field_validator("localDate")
+    @classmethod
+    def validate_calendar_date(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _ISO_DATE_RE.fullmatch(value):
+            raise ValueError("localDate must be YYYY-MM-DD")
+        date.fromisoformat(value)
+        return value
 
 
 class TokensUpsertRequest(BaseModel):
     rawTokenDump: Any | None = None
-    encryptedTokens: str | None = None
-    iv: str | None = None
-    authTag: str | None = None
-    garminEmail: str | None = None
+    encryptedTokens: str | None = Field(default=None, max_length=MAX_B64_CIPHERTEXT_CHARS)
+    iv: str | None = Field(default=None, max_length=MAX_B64_META_CHARS)
+    authTag: str | None = Field(default=None, max_length=MAX_B64_META_CHARS)
+    garminEmail: str | None = Field(default=None, max_length=MAX_EMAIL_CHARS)
 
 
 def require_internal_secret(
@@ -53,9 +78,11 @@ def require_internal_secret(
 ) -> None:
     expected = os.environ.get("PATHFIT_INTERNAL_SECRET", "").strip()
     provided = (x_pathfit_internal_secret or "").strip()
-    if not expected or not provided:
+    if len(expected) < MIN_INTERNAL_SECRET_LENGTH or not provided:
         raise HTTPException(status_code=401, detail="Unauthorized")
-    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+    expected_digest = hashlib.sha256(expected.encode("utf-8")).digest()
+    provided_digest = hashlib.sha256(provided.encode("utf-8")).digest()
+    if not hmac.compare_digest(provided_digest, expected_digest):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -75,18 +102,18 @@ def get_credential_store(request: Request) -> CredentialStore:
     return store
 
 
-def _decrypt_sync_tokens(body: SyncRequest) -> Any:
+def _decrypt_sync_tokens(encrypted_tokens: str, iv: str, auth_tag: str) -> Any:
     try:
         return decrypt_json(
             {
-                "encryptedTokens": body.encryptedTokens,
-                "iv": body.iv,
-                "authTag": body.authTag,
+                "encryptedTokens": encrypted_tokens,
+                "iv": iv,
+                "authTag": auth_tag,
             }
         )
     except ValueError as exc:
         raise HTTPException(
-            status_code=400, detail=f"Invalid encrypted Garmin token payload: {exc}"
+            status_code=400, detail="Invalid encrypted Garmin token payload"
         ) from exc
 
 
@@ -95,9 +122,21 @@ def create_app(
     garmin_adapter: GarminAdapter | None = None,
     credential_store: CredentialStore | None = None,
 ) -> FastAPI:
-    application = FastAPI(title="PathFit Garmin Sidecar", docs_url=None, redoc_url=None)
+    application = FastAPI(
+        title="PathFit Garmin Sidecar",
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
     application.state.garmin_adapter = garmin_adapter or LiveGarminAdapter()
     application.state.credential_store = credential_store or PostgresCredentialStore()
+
+    @application.middleware("http")
+    async def attach_security_headers(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        for header, value in SECURITY_HEADERS.items():
+            response.headers[header] = value
+        return response
 
     @application.get("/garmin/health")
     def health() -> dict[str, Any]:
@@ -110,17 +149,17 @@ def create_app(
         body: SyncRequest,
         adapter: GarminAdapter = Depends(get_garmin_adapter),
     ) -> JSONResponse:
-        token_dump = _decrypt_sync_tokens(body)
+        token_dump = _decrypt_sync_tokens(body.encryptedTokens, body.iv, body.authTag)
         try:
             result = adapter.fetch_daily(
                 token_dump,
                 local_date=body.localDate,
                 garmin_email=body.garminEmail,
             )
-        except GarminReauthRequiredError as exc:
+        except GarminReauthRequiredError:
             return JSONResponse(
                 status_code=401,
-                content={"status": "needs_reauth", "error": str(exc)},
+                content={"status": "needs_reauth", "error": "Garmin authentication expired"},
             )
 
         payload = dict(result.data)
@@ -137,17 +176,17 @@ def create_app(
         body: SyncRequest,
         adapter: GarminAdapter = Depends(get_garmin_adapter),
     ) -> JSONResponse:
-        token_dump = _decrypt_sync_tokens(body)
+        token_dump = _decrypt_sync_tokens(body.encryptedTokens, body.iv, body.authTag)
         try:
             result = adapter.fetch_baseline(
                 token_dump,
                 local_date=body.localDate,
                 garmin_email=body.garminEmail,
             )
-        except GarminReauthRequiredError as exc:
+        except GarminReauthRequiredError:
             return JSONResponse(
                 status_code=401,
-                content={"status": "needs_reauth", "error": str(exc)},
+                content={"status": "needs_reauth", "error": "Garmin authentication expired"},
             )
 
         payload = dict(result.data)
@@ -166,22 +205,28 @@ def create_app(
     ) -> dict[str, Any]:
         if body.rawTokenDump is not None:
             try:
+                serialized = json.dumps(
+                    body.rawTokenDump, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid Garmin token dump"
+                ) from exc
+            if len(serialized) > MAX_CIPHERTEXT_BYTES:
+                raise HTTPException(
+                    status_code=400, detail="Garmin token dump exceeds maximum size"
+                )
+            try:
                 encrypted = encrypt_json(body.rawTokenDump)
             except ValueError as exc:
                 raise HTTPException(
-                    status_code=400, detail=f"Failed to encrypt token dump: {exc}"
+                    status_code=400, detail="Failed to encrypt Garmin token payload"
                 ) from exc
             encrypted_tokens = encrypted["encryptedTokens"]
             iv = encrypted["iv"]
             auth_tag = encrypted["authTag"]
         elif body.encryptedTokens and body.iv and body.authTag:
-            try:
-                validate_encrypted_fields(body.encryptedTokens, body.iv, body.authTag)
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid pre-encrypted token fields: {exc}",
-                ) from exc
+            _decrypt_sync_tokens(body.encryptedTokens, body.iv, body.authTag)
             encrypted_tokens = body.encryptedTokens
             iv = body.iv
             auth_tag = body.authTag

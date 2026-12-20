@@ -36,7 +36,7 @@ export default defineTool({
       restingHr: z.number().int().positive().nullable().optional(),
       avgWeeklyIntensityMins: z.number().int().min(0).nullable().optional(),
       baselineHrv: z.number().positive().nullable().optional(),
-      benchmarksJson: z.record(z.unknown()).nullable().optional(),
+      benchmarksJson: z.record(z.string(), z.unknown()).nullable().optional(),
     }),
     z.object({
       action: z.literal("upsert_okr"),

@@ -2,6 +2,10 @@ import { eq } from "drizzle-orm";
 import type { PathFitDb } from "../db";
 import { videos, youtubeChannels } from "../db/schema";
 import { parseIsoDurationToSeconds, type VideoBucket } from "./coaching-rules";
+import {
+  isValidYouTubeChannelId,
+  isValidYouTubeVideoId,
+} from "./security";
 
 export interface YouTubeRefreshResult {
   status: "ok" | "skipped" | "error";
@@ -98,6 +102,9 @@ export async function refreshYouTubeCatalog(
   let channelsScanned = 0;
 
   for (const ch of channels) {
+    if (!isValidYouTubeChannelId(ch.channelId)) {
+      continue;
+    }
     try {
       const channelRes = await youtube.channels.list({
         part: ["contentDetails"],
@@ -117,7 +124,7 @@ export async function refreshYouTubeCatalog(
 
       const videoIds = (playlistRes.data.items ?? [])
         .map((item) => item.contentDetails?.videoId)
-        .filter((id): id is string => Boolean(id));
+        .filter((id): id is string => Boolean(id && isValidYouTubeVideoId(id)));
 
       if (videoIds.length > 0) {
         const detailsRes = await youtube.videos.list({
@@ -129,7 +136,7 @@ export async function refreshYouTubeCatalog(
           const ytId = item.id;
           const title = item.snippet?.title?.trim();
           const isoDuration = item.contentDetails?.duration ?? "";
-          if (!ytId || !title) continue;
+          if (!ytId || !isValidYouTubeVideoId(ytId) || !title) continue;
 
           const durationSec = parseIsoDurationToSeconds(isoDuration);
           // Skip shorts (< 4 min) and marathons (> 65 min)

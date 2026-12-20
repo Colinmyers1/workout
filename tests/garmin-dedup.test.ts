@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setDbOverrideForTests, type PathFitDb } from "../db";
 import * as schema from "../db/schema";
+import { encryptJson } from "../lib/crypto";
 import {
   ingestGarminPayload,
   markGarminNeedsReauth,
@@ -313,34 +315,45 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
   });
 
   it("persists rotated encrypted tokens during daily sync", async () => {
-    await db.insert(schema.garminCredentials).values({
-      id: 1,
-      encryptedTokens: "old-cipher",
-      iv: "old-iv",
-      authTag: "old-tag",
-      garminEmail: "owner@example.com",
-    });
+    const prevKey = process.env.GARMIN_TOKEN_ENCRYPTION_KEY;
+    const testKey = randomBytes(32).toString("base64");
+    process.env.GARMIN_TOKEN_ENCRYPTION_KEY = testKey;
 
-    await ingestGarminPayload(
-      db,
-      {
-        localDate,
-        rotatedEncryptedTokens: {
-          ciphertext: "new-cipher",
-          iv: "new-iv",
-          authTag: "new-tag",
+    try {
+      const oldEncrypted = encryptJson({ di_token: "old-token" }, testKey);
+      const rotatedEncrypted = encryptJson({ di_token: "new-token" }, testKey);
+
+      await db.insert(schema.garminCredentials).values({
+        id: 1,
+        encryptedTokens: oldEncrypted.ciphertext,
+        iv: oldEncrypted.iv,
+        authTag: oldEncrypted.authTag,
+        garminEmail: "owner@example.com",
+      });
+
+      await ingestGarminPayload(
+        db,
+        {
+          localDate,
+          rotatedEncryptedTokens: rotatedEncrypted,
         },
-      },
-      { now: syncNow }
-    );
+        { now: syncNow }
+      );
 
-    const [cred] = await db
-      .select()
-      .from(schema.garminCredentials)
-      .where(eq(schema.garminCredentials.id, 1));
-    expect(cred.encryptedTokens).toBe("new-cipher");
-    expect(cred.iv).toBe("new-iv");
-    expect(cred.authTag).toBe("new-tag");
+      const [cred] = await db
+        .select()
+        .from(schema.garminCredentials)
+        .where(eq(schema.garminCredentials.id, 1));
+      expect(cred.encryptedTokens).toBe(rotatedEncrypted.ciphertext);
+      expect(cred.iv).toBe(rotatedEncrypted.iv);
+      expect(cred.authTag).toBe(rotatedEncrypted.authTag);
+    } finally {
+      if (prevKey === undefined) {
+        delete process.env.GARMIN_TOKEN_ENCRYPTION_KEY;
+      } else {
+        process.env.GARMIN_TOKEN_ENCRYPTION_KEY = prevKey;
+      }
+    }
   });
 
   it("flips garminStatus to needs_reauth and enforces 24h alert cooldown", async () => {

@@ -2,10 +2,12 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getSessionCookie } from "better-auth/cookies";
 
 function isDevBypassEnabled(): boolean {
-  return (
-    process.env.NODE_ENV !== "production" &&
-    process.env.PATHFIT_DEV_BYPASS_AUTH === "1"
-  );
+  // Keep proxy Edge-safe (no DB imports) and fail closed on any hosted Vercel environment.
+  const isHostedOrProd =
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL === "1" ||
+    Boolean(process.env.VERCEL_ENV?.trim());
+  return !isHostedOrProd && process.env.PATHFIT_DEV_BYPASS_AUTH === "1";
 }
 
 function isProtectedPath(pathname: string): boolean {

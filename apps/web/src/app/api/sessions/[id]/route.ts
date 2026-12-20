@@ -1,15 +1,24 @@
 import { eq } from "drizzle-orm";
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getDb } from "../../../../../../../db";
 import { workoutSessions } from "../../../../../../../db/schema";
 import {
-  loadSerializedSession,
-} from "@/lib/dashboard-loader";
+  isValidSessionId,
+  readJsonBodyWithLimit,
+} from "../../../../../../../lib/security";
+import { loadSerializedSession } from "@/lib/dashboard-loader";
 import { updateDemoSessionStatus } from "@/lib/demo-store";
-import { isDemoFallbackAllowed, requireOwnerSession } from "@/lib/server-auth";
+import {
+  isDemoFallbackAllowed,
+  logServerError,
+  noStoreJson,
+  requireOwnerMutation,
+  requireOwnerSession,
+} from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
+
+const MAX_BODY_BYTES = 32 * 1024;
 
 const patchSessionSchema = z.object({
   status: z.enum(["completed", "skipped", "deferred_evening"]),
@@ -21,19 +30,23 @@ export async function GET(
 ) {
   const owner = await requireOwnerSession(request.headers);
   if (!owner) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return noStoreJson({ error: "Unauthorized" }, { status: 401 });
   }
 
   const { id } = await context.params;
+  if (!isValidSessionId(id)) {
+    return noStoreJson({ error: "Invalid session ID" }, { status: 400 });
+  }
+
   try {
     const session = await loadSerializedSession(id);
     if (!session) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      return noStoreJson({ error: "Session not found" }, { status: 404 });
     }
-    return NextResponse.json({ session });
+    return noStoreJson({ session });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to load session";
-    return NextResponse.json({ error: message }, { status: 500 });
+    logServerError("GET /api/sessions/[id]", err);
+    return noStoreJson({ error: "Failed to load session" }, { status: 500 });
   }
 }
 
@@ -41,35 +54,37 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const owner = await requireOwnerSession(request.headers);
-  if (!owner) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
-
-  const parsed = patchSessionSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Invalid status", details: parsed.error.flatten() },
-      { status: 400 }
-    );
+  const auth = await requireOwnerMutation(request);
+  if (!auth.authorized) {
+    return auth.response;
   }
 
   const { id } = await context.params;
+  if (!isValidSessionId(id)) {
+    return noStoreJson({ error: "Invalid session ID" }, { status: 400 });
+  }
+
+  const bodyResult = await readJsonBodyWithLimit(request, MAX_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return noStoreJson(
+      { error: bodyResult.error },
+      { status: bodyResult.status }
+    );
+  }
+
+  const parsed = patchSessionSchema.safeParse(bodyResult.data);
+  if (!parsed.success) {
+    return noStoreJson({ error: "Invalid status" }, { status: 400 });
+  }
+
   const { status } = parsed.data;
 
   if (isDemoFallbackAllowed()) {
     const updated = updateDemoSessionStatus(id, status);
     if (!updated) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      return noStoreJson({ error: "Session not found" }, { status: 404 });
     }
-    return NextResponse.json({ session: updated });
+    return noStoreJson({ session: updated });
   }
 
   try {
@@ -81,7 +96,7 @@ export async function PATCH(
       .limit(1);
 
     if (!existing) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      return noStoreJson({ error: "Session not found" }, { status: 404 });
     }
 
     await db
@@ -93,10 +108,9 @@ export async function PATCH(
       .where(eq(workoutSessions.id, id));
 
     const updated = await loadSerializedSession(id);
-    return NextResponse.json({ session: updated });
+    return noStoreJson({ session: updated });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to update session";
-    return NextResponse.json({ error: message }, { status: 500 });
+    logServerError("PATCH /api/sessions/[id]", err);
+    return noStoreJson({ error: "Failed to update session" }, { status: 500 });
   }
 }

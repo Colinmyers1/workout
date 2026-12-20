@@ -1,4 +1,3 @@
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getDb } from "../../../../../../db";
 import { videos } from "../../../../../../db/schema";
@@ -7,13 +6,21 @@ import {
   selectFreshVideosForSession,
 } from "../../../../../../lib/coaching-rules";
 import { getAppBaseUrl } from "../../../../../../lib/env";
+import { readJsonBodyWithLimit } from "../../../../../../lib/security";
 import { createWorkoutSession } from "../../../../../../lib/session-service";
 import { serializeSession } from "@/lib/dashboard-loader";
 import { createDemoSession } from "@/lib/demo-store";
 import { skillToBucket } from "@/lib/format";
-import { isDemoFallbackAllowed, requireOwnerSession } from "@/lib/server-auth";
+import {
+  isDemoFallbackAllowed,
+  logServerError,
+  noStoreJson,
+  requireOwnerMutation,
+} from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
+
+const MAX_BODY_BYTES = 32 * 1024;
 
 const createSessionSchema = z.object({
   skillUsed: z.string().min(1).max(80).default("morning-strength"),
@@ -34,30 +41,28 @@ const createSessionSchema = z.object({
     .optional(),
   difficultyTier: z.number().int().min(1).max(3).optional(),
   targetDurationMin: z.number().int().min(5).max(90).optional(),
-  warmupVideoId: z.string().nullable().optional(),
-  mainVideoIds: z.array(z.string().min(1)).optional(),
-  cooldownVideoId: z.string().nullable().optional(),
+  warmupVideoId: z.string().max(120).nullable().optional(),
+  mainVideoIds: z.array(z.string().min(1).max(120)).max(10).optional(),
+  cooldownVideoId: z.string().max(120).nullable().optional(),
 });
 
 export async function POST(request: Request) {
-  const owner = await requireOwnerSession(request.headers);
-  if (!owner) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireOwnerMutation(request);
+  if (!auth.authorized) {
+    return auth.response;
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
-
-  const parsed = createSessionSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Invalid session payload", details: parsed.error.flatten() },
-      { status: 400 }
+  const bodyResult = await readJsonBodyWithLimit(request, MAX_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return noStoreJson(
+      { error: bodyResult.error },
+      { status: bodyResult.status }
     );
+  }
+
+  const parsed = createSessionSchema.safeParse(bodyResult.data);
+  if (!parsed.success) {
+    return noStoreJson({ error: "Invalid session payload" }, { status: 400 });
   }
 
   const input = parsed.data;
@@ -69,7 +74,7 @@ export async function POST(request: Request) {
       ...input,
       scheduledDate,
     });
-    return NextResponse.json(
+    return noStoreJson(
       {
         session,
         sessionId: session.id,
@@ -109,7 +114,7 @@ export async function POST(request: Request) {
     });
     const session = serializeSession(created);
 
-    return NextResponse.json(
+    return noStoreJson(
       {
         session,
         sessionId: session.id,
@@ -118,8 +123,7 @@ export async function POST(request: Request) {
       { status: 201 }
     );
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to create session";
-    return NextResponse.json({ error: message }, { status: 500 });
+    logServerError("POST /api/sessions", err);
+    return noStoreJson({ error: "Failed to create session" }, { status: 500 });
   }
 }

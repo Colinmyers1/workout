@@ -1,42 +1,53 @@
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getDb } from "../../../../../../../db";
 import { storeEncryptedGarminTokens } from "../../../../../../../lib/garmin-client";
+import { readJsonBodyWithLimit } from "../../../../../../../lib/security";
 import {
   isDemoFallbackAllowed,
+  logServerError,
+  noStoreJson,
   requireOwnerOrInternalSecret,
 } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 
+const MAX_BODY_BYTES = 64 * 1024;
+
 const tokensSchema = z.object({
-  rawTokenDump: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
-  garminEmail: z.string().email().nullable().optional(),
+  rawTokenDump: z.union([
+    z.string().min(1).max(60000),
+    z.record(z.string(), z.unknown()),
+  ]),
+  garminEmail: z.string().email().max(254).nullable().optional(),
 });
 
 export async function POST(request: Request) {
   const authResult = await requireOwnerOrInternalSecret(request);
   if (!authResult.authorized) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return noStoreJson(
+      { error: authResult.error },
+      { status: authResult.status }
+    );
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  const bodyResult = await readJsonBodyWithLimit(request, MAX_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return noStoreJson(
+      { error: bodyResult.error },
+      { status: bodyResult.status }
+    );
   }
 
-  const parsed = tokensSchema.safeParse(body);
+  const parsed = tokensSchema.safeParse(bodyResult.data);
   if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Invalid Garmin tokens payload", details: parsed.error.flatten() },
+    return noStoreJson(
+      { error: "Invalid Garmin tokens payload" },
       { status: 400 }
     );
   }
 
   if (isDemoFallbackAllowed()) {
-    return NextResponse.json(
+    return noStoreJson(
       {
         error:
           "DATABASE_URL is not configured; cannot persist encrypted Garmin tokens in demo mode.",
@@ -51,14 +62,16 @@ export async function POST(request: Request) {
       parsed.data.rawTokenDump,
       parsed.data.garminEmail ?? null
     );
-    return NextResponse.json({
+    return noStoreJson({
       ok: true,
       garminStatus: "connected",
       updatedAt: saved.updatedAt,
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to store Garmin tokens";
-    return NextResponse.json({ error: message }, { status: 500 });
+    logServerError("POST /api/garmin/tokens", err);
+    return noStoreJson(
+      { error: "Failed to store Garmin tokens" },
+      { status: 500 }
+    );
   }
 }

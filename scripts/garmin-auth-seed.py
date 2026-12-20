@@ -19,12 +19,29 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def _strip_trailing_slash(url: str) -> str:
     return url.rstrip("/")
+
+
+def _validate_app_base_url(url: str) -> str:
+    normalized = _strip_trailing_slash(url.strip())
+    parsed = urllib.parse.urlsplit(normalized)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("https", "http") or not host:
+        raise ValueError("APP_BASE_URL must be a valid https:// (or loopback http://) URL")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            "Refusing plaintext HTTP for non-loopback host; use https:// for remote targets"
+        )
+    return normalized
 
 
 def _prompt_non_empty(label: str, *, secret: bool = False) -> str:
@@ -89,6 +106,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--app-base-url",
+        "--url",
+        dest="app_base_url",
         default=os.environ.get("APP_BASE_URL", "").strip(),
         help="PathFit web base URL (defaults to APP_BASE_URL env var).",
     )
@@ -113,11 +132,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
-    app_base_url = _strip_trailing_slash(args.app_base_url)
-    if not app_base_url:
-        app_base_url = _strip_trailing_slash(
-            _prompt_non_empty("PathFit APP_BASE_URL (e.g. http://localhost:3000): ")
+    raw_base_url = args.app_base_url.strip()
+    if not raw_base_url:
+        raw_base_url = _prompt_non_empty(
+            "PathFit APP_BASE_URL (e.g. http://localhost:3000): "
         )
+
+    try:
+        app_base_url = _validate_app_base_url(raw_base_url)
+    except ValueError as exc:
+        print(f"Invalid app base URL: {exc}", file=sys.stderr)
+        return 1
 
     internal_secret = args.internal_secret
     if not internal_secret:
