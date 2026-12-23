@@ -1,42 +1,54 @@
 import path from "node:path";
 import type { NextConfig } from "next";
+import { getAppBaseUrl, isHostedOrProductionEnv } from "../../lib/env";
 
-const isProd =
-  process.env.NODE_ENV === "production" ||
-  process.env.VERCEL === "1" ||
-  Boolean(process.env.VERCEL_ENV?.trim());
+const isHostedOrProd = isHostedOrProductionEnv();
+const isHttpsBase = getAppBaseUrl().startsWith("https://");
 
-const scriptSrc = isProd
+const scriptSrc = isHostedOrProd
   ? "script-src 'self' 'unsafe-inline' https://www.youtube.com https://s.ytimg.com"
   : "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.youtube.com https://s.ytimg.com";
 
-const contentSecurityPolicy = [
+const cspDirectives = [
   "default-src 'self'",
   scriptSrc,
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
   "img-src 'self' data: https://i.ytimg.com",
-  "frame-src https://www.youtube-nocookie.com https://www.youtube.com",
+  "frame-src https://www.youtube-nocookie.com",
   "connect-src 'self'",
+  "worker-src 'self'",
   "frame-ancestors 'none'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
-].join("; ");
+];
+
+if (isHttpsBase) {
+  cspDirectives.push("upgrade-insecure-requests");
+}
+
+const contentSecurityPolicy = cspDirectives.join("; ");
 
 const securityHeaders = [
   { key: "Content-Security-Policy", value: contentSecurityPolicy },
+  { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "X-Frame-Options", value: "DENY" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   {
     key: "Permissions-Policy",
-    value: "camera=(), microphone=(), geolocation=(), payment=()",
+    value:
+      "camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=()",
   },
-  {
-    key: "Strict-Transport-Security",
-    value: "max-age=63072000; includeSubDomains; preload",
-  },
+  ...(isHttpsBase
+    ? [
+        {
+          key: "Strict-Transport-Security",
+          value: "max-age=63072000; includeSubDomains; preload",
+        },
+      ]
+    : []),
 ];
 
 const noStoreHeaders = [
@@ -49,8 +61,9 @@ const nextConfig: NextConfig = {
   experimental: {
     externalDir: true,
     agentUpgrade: false,
+    authInterrupts: true,
   },
-  serverExternalPackages: ["@neondatabase/serverless", "googleapis"],
+  serverExternalPackages: ["better-sqlite3"],
   turbopack: {
     root: path.resolve(import.meta.dirname, "../.."),
   },
@@ -73,6 +86,10 @@ const nextConfig: NextConfig = {
       },
       {
         source: "/api/:path*",
+        headers: noStoreHeaders,
+      },
+      {
+        source: "/sw.js",
         headers: noStoreHeaders,
       },
     ];

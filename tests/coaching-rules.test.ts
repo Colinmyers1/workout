@@ -289,6 +289,57 @@ describe("evaluateProgressiveOverload", () => {
         .recommendation
     ).toBe("maintain");
   });
+
+  it("NEW-1: maintains load when two different strength exercises log RPE <= 6", () => {
+    const crossExercise: BenchmarkLike[] = [
+      {
+        exerciseName: "Push-up",
+        category: "strength",
+        metricValue: 1,
+        reps: 15,
+        rpe: 5,
+        recordedAt: "2026-12-10",
+      },
+      {
+        exerciseName: "Goblet Squat",
+        category: "strength",
+        metricValue: 40,
+        reps: 10,
+        rpe: 6,
+        recordedAt: "2026-12-12",
+      },
+    ];
+
+    const decision = evaluateProgressiveOverload(crossExercise, 60, 60, []);
+    expect(decision.recommendation).toBe("maintain");
+    expect(decision.weightDeltaLbs).toBe(0);
+    expect(decision.tierDelta).toBe(0);
+  });
+
+  it("progresses case-insensitively on the same normalized exercise name", () => {
+    const sameNormalized: BenchmarkLike[] = [
+      {
+        exerciseName: "  goblet squat ",
+        category: "strength",
+        metricValue: 40,
+        reps: 10,
+        rpe: 6,
+        recordedAt: "2026-12-10",
+      },
+      {
+        exerciseName: "Goblet Squat",
+        category: "strength",
+        metricValue: 40,
+        reps: 10,
+        rpe: 5,
+        recordedAt: "2026-12-12",
+      },
+    ];
+
+    const decision = evaluateProgressiveOverload(sameNormalized, 60, 60, []);
+    expect(decision.recommendation).toBe("progress");
+    expect(decision.weightDeltaLbs).toBe(5);
+  });
 });
 
 describe("computeOkrPacing", () => {

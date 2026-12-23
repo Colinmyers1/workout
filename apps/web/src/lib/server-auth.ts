@@ -1,30 +1,14 @@
 import { NextResponse } from "next/server";
+import { verifyTailscaleOwner, type OwnerIdentity } from "../../../../lib/auth";
 import {
-  isInternalSecretValid,
-  verifyOwnerSession,
-  type OwnerSession,
-} from "../../../../lib/auth";
-import {
-  getAllowedOwnerEmail,
-  isDevBypassAuthEnabled,
-  isHostedOrProductionEnv,
-} from "../../../../lib/env";
-import {
+  hasJsonContentType,
   NO_STORE_HEADERS,
   verifySameOriginRequest,
 } from "../../../../lib/security";
 
-export type { OwnerSession };
+export type { OwnerIdentity };
 
-export function isLocalDevBypassActive(): boolean {
-  return isDevBypassAuthEnabled();
-}
-
-export function isDemoFallbackAllowed(): boolean {
-  return !isHostedOrProductionEnv() && !process.env.DATABASE_URL?.trim();
-}
-
-export function noStoreJson(data: unknown, init?: ResponseInit): NextResponse {
+export function noStoreJson<T>(data: T, init?: ResponseInit): NextResponse {
   const headers = new Headers(init?.headers);
   for (const [key, value] of Object.entries(NO_STORE_HEADERS)) {
     headers.set(key, value);
@@ -35,34 +19,35 @@ export function noStoreJson(data: unknown, init?: ResponseInit): NextResponse {
   });
 }
 
+/**
+ * Logs only context + error class name (never raw err.message, URLs, tokens, or PHI).
+ */
 export function logServerError(context: string, err: unknown): void {
   const errName = err instanceof Error ? err.name : "UnknownError";
   console.error(`[pathfit] ${context} failed (${errName})`);
 }
 
-export async function requireOwnerSession(
-  headers: Headers
-): Promise<OwnerSession | null> {
-  if (isLocalDevBypassActive()) {
-    return {
-      userId: "dev-owner",
-      email: getAllowedOwnerEmail() ?? "dev@pathfit.local",
-      name: "PathFit Dev Owner",
-    };
-  }
-
-  return verifyOwnerSession(headers);
+export function requireOwnerAuthResult(headers: Headers) {
+  return verifyTailscaleOwner(headers);
 }
 
-export async function requireOwnerMutation(
-  request: Request
-): Promise<
-  | { authorized: true; session: OwnerSession }
-  | { authorized: false; response: NextResponse }
-> {
+export function requireOwnerSession(headers: Headers): OwnerIdentity | null {
+  const result = verifyTailscaleOwner(headers);
+  return result.ok ? result.owner : null;
+}
+
+/**
+ * Guards state-changing routes with:
+ * 1. Fail-closed same-origin CSRF verification (Sec-Fetch-Site -> Origin -> Referer)
+ * 2. Fail-closed Tailscale Serve owner authentication + Host validation
+ * 3. Content-Type: application/json (415) unless `allowEmptyBody` is set and body is empty
+ */
+export function requireOwnerMutation(
+  request: Request,
+  options?: { allowEmptyBody?: boolean }
+): { owner: OwnerIdentity } | { response: NextResponse } {
   if (!verifySameOriginRequest(request)) {
     return {
-      authorized: false,
       response: noStoreJson(
         { error: "Cross-origin request blocked" },
         { status: 403 }
@@ -70,38 +55,48 @@ export async function requireOwnerMutation(
     };
   }
 
-  const session = await requireOwnerSession(request.headers);
-  if (!session) {
+  const authResult = verifyTailscaleOwner(request.headers);
+  if (!authResult.ok) {
     return {
-      authorized: false,
-      response: noStoreJson({ error: "Unauthorized" }, { status: 401 }),
+      response: noStoreJson(
+        { error: authResult.error },
+        { status: authResult.status }
+      ),
     };
   }
 
-  return { authorized: true, session };
-}
-
-export async function requireOwnerOrInternalSecret(
-  request: Request
-): Promise<
-  | { authorized: true; via: "internal" | "session"; session: OwnerSession | null }
-  | { authorized: false; status: 401 | 403; error: string }
-> {
-  if (isInternalSecretValid(request)) {
-    return { authorized: true, via: "internal", session: null };
-  }
-
-  const session = await requireOwnerSession(request.headers);
-  if (session) {
-    if (!verifySameOriginRequest(request)) {
+  const isJson = hasJsonContentType(request);
+  if (!isJson) {
+    if (!options?.allowEmptyBody) {
       return {
-        authorized: false,
-        status: 403,
-        error: "Cross-origin request blocked",
+        response: noStoreJson(
+          { error: "Content-Type must be application/json" },
+          { status: 415 }
+        ),
       };
     }
-    return { authorized: true, via: "session", session };
+
+    const rawContentType = request.headers.get("content-type")?.trim();
+    const contentLengthHeader = request.headers.get("content-length")?.trim();
+    const declaredLen = contentLengthHeader
+      ? Number.parseInt(contentLengthHeader, 10)
+      : 0;
+    const hasTransferEncoding = Boolean(
+      request.headers.get("transfer-encoding")?.trim()
+    );
+    if (
+      rawContentType ||
+      (Number.isFinite(declaredLen) && declaredLen > 0) ||
+      hasTransferEncoding
+    ) {
+      return {
+        response: noStoreJson(
+          { error: "Content-Type must be application/json" },
+          { status: 415 }
+        ),
+      };
+    }
   }
 
-  return { authorized: false, status: 401, error: "Unauthorized" };
+  return { owner: authResult.owner };
 }

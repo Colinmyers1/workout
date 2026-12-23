@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.pathfit.tick</string>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO_DIR__</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE_BIN__</string>
+    <string>__REPO_DIR__/node_modules/tsx/dist/cli.mjs</string>
+    <string>__REPO_DIR__/scripts/pathfit-tick.ts</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PATHFIT_TZ</key>
+    <string>America/New_York</string>
+    <key>PATHFIT_DB_PATH</key>
+    <string>__HOME__/Library/Application Support/PathFit/pathfit.db</string>
+    <key>PATHFIT_LLM_MODE</key>
+    <string>ollama</string>
+    <key>OLLAMA_BASE_URL</key>
+    <string>http://127.0.0.1:11434</string>
+    <key>OLLAMA_MODEL</key>
+    <string>qwen3.5:9b</string>
+    <key>PATHFIT_NOTIFIER</key>
+    <string>webpush</string>
+    <key>VAPID_SUBJECT</key>
+    <string>mailto:__OWNER_EMAIL__</string>
+    <key>GARMIN_KEY_EXPIRES_AT</key>
+    <string>__GARMIN_KEY_EXPIRES_AT__</string>
+  </dict>
+
+  <key>StartInterval</key>
+  <integer>300</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/PathFit/tick.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/PathFit/tick.err.log</string>
+</dict>
+</plist>

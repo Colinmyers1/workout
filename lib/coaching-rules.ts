@@ -1,4 +1,7 @@
 import { getTimezone } from "./env";
+import { isValidIsoCalendarDate } from "./security";
+
+export { isValidIsoCalendarDate };
 
 export type SkillName =
   | "morning-strength"
@@ -384,24 +387,6 @@ export function evaluateProgressiveOverload(
         };
       }
     }
-  }
-
-  // Fallback check if caller supplied two distinct consecutive low-RPE strength entries
-  if (
-    strengthBenchmarks.length >= 2 &&
-    strengthBenchmarks[0].rpe !== null &&
-    strengthBenchmarks[1].rpe !== null &&
-    strengthBenchmarks[0].rpe <= 6 &&
-    strengthBenchmarks[1].rpe <= 6
-  ) {
-    return {
-      recommendation: "progress",
-      weightDeltaLbs: 5,
-      tierDelta: 1,
-      suggestedSkill: "morning-strength",
-      exerciseName: strengthBenchmarks[0].exerciseName,
-      reason: "Two consecutive strength sessions logged RPE <= 6; ready to progress (+5 lbs or next difficulty tier).",
-    };
   }
 
   return {

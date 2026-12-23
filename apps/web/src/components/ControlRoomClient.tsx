@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import {
   Activity,
   Clock,
-  LogOut,
   MessageSquare,
   Moon,
   Play,
@@ -15,7 +14,6 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { authClient } from "@/lib/auth-client";
 import {
   formatBucketLabel,
   formatEasternDisplayDate,
@@ -29,6 +27,7 @@ import type { SerializedDashboardSummary, VideoBucket } from "@/lib/types";
 import { ActivityHeatmap } from "./ActivityHeatmap";
 import { CoachChatDrawer } from "./CoachChatDrawer";
 import { OkrBoard } from "./OkrBoard";
+import { PushNotificationsControl } from "./PushNotificationsControl";
 import { WhoRings } from "./WhoRings";
 
 interface ControlRoomClientProps {
@@ -63,10 +62,12 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
   const [launching, setLaunching] = useState<"primary" | "saver" | null>(null);
   const [mutatingState, setMutatingState] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [coachOpen, setCoachOpen] = useState(false);
-  const [coachPrompt, setCoachPrompt] = useState<string | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [addChannelOpen, setAddChannelOpen] = useState(false);
+  const [coachOpen, setCoachOpen] = useState(false);
+  const [coachInitialPrompt, setCoachInitialPrompt] = useState<string | null>(
+    null
+  );
 
   // Manual activity modal state
   const [manualCategory, setManualCategory] = useState<
@@ -98,13 +99,13 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
   const isRestDayToday = data.appState.restDayDate === data.todayEt;
   const trainerNotes = data.recentLogs.filter((l) => Boolean(l.trainerNote));
 
-  async function refreshDashboard() {
+  const refreshDashboard = useCallback(async () => {
     const res = await fetch("/api/dashboard", { cache: "no-store" });
     if (res.ok) {
       const next = (await res.json()) as SerializedDashboardSummary;
       setData(next);
     }
-  }
+  }, []);
 
   async function patchState(payload: Record<string, unknown>, successMsg: string) {
     setMutatingState(true);
@@ -146,7 +147,11 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
           `Garmin synced (${body.insertedCount ?? 0} new, ${body.mergedCount ?? 0} merged).`
         );
       } else if (body.status === "needs_reauth") {
-        showToast("Garmin needs re-auth — re-seed tokens via CLI.");
+        showToast(
+          "Garmin needs re-auth — update Personal API key in macOS Keychain."
+        );
+      } else if (body.status === "cooldown") {
+        showToast("Garmin synced recently — try again in a few minutes.");
       } else {
         showToast(body.error ?? "Garmin service is not linked yet.");
       }
@@ -267,18 +272,8 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
     }
   }
 
-  async function handleSignOut() {
-    try {
-      await authClient.signOut();
-    } catch {
-      // Navigate to sign-in regardless
-    }
-    router.push("/sign-in");
-    router.refresh();
-  }
-
   function openCoachWithPrompt(prompt?: string) {
-    if (prompt) setCoachPrompt(prompt);
+    setCoachInitialPrompt(prompt ?? null);
     setCoachOpen(true);
   }
 
@@ -323,34 +318,11 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
               <MessageSquare size={13} aria-hidden="true" />
               <span>Coach Chat</span>
             </button>
-
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => void handleSignOut()}
-              aria-label="Sign out"
-              title="Sign out"
-            >
-              <LogOut size={14} aria-hidden="true" />
-              <span className="sr-only">Sign out</span>
-            </button>
           </div>
         </div>
       </header>
 
       <main className="page-container">
-        {data.isDemo ? (
-          <div className="demo-banner" role="status">
-            <span>
-              <strong>Local Preview Mode:</strong> <code>DATABASE_URL</code> is not
-              set. Interactive sessions, debriefs, and toggles run against in-memory
-              demo state.
-            </span>
-            <span className="mono" style={{ fontSize: 11 }}>
-              SEEDED · {data.videoCount} VIDEOS
-            </span>
-          </div>
-        ) : null}
 
         {/* Hero Directive Card */}
         <section className="card hero-card" aria-labelledby="directive-heading">
@@ -556,10 +528,14 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
                   </button>
                 </div>
 
+                <PushNotificationsControl />
+
                 <div
                   className="mono"
                   style={{
                     marginTop: 12,
+                    paddingTop: 12,
+                    borderTop: "1px solid var(--border)",
                     fontSize: 11,
                     color: "var(--ink-muted)",
                     display: "flex",
@@ -914,10 +890,11 @@ export function ControlRoomClient({ initialData }: ControlRoomClientProps) {
       ) : null}
 
       <CoachChatDrawer
-        open={coachOpen}
+        isOpen={coachOpen}
         onClose={() => setCoachOpen(false)}
-        initialPrompt={coachPrompt}
-        onConsumeInitialPrompt={() => setCoachPrompt(null)}
+        onDashboardUpdated={refreshDashboard}
+        initialPrompt={coachInitialPrompt}
+        onConsumeInitialPrompt={() => setCoachInitialPrompt(null)}
       />
 
       {toast ? (

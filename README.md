@@ -1,38 +1,39 @@
 # PathFit v1.0
 
-PathFit is a single-owner, Stoic AI fitness coach and workout control room hosted on **Vercel** using **Vercel Services** (`vercel.ts` via `withEve`). It combines a Next.js 16 web dashboard and distraction-free YouTube workout player, an `eve` coaching agent with Telegram webhooks and scheduled check-ins, a private Python FastAPI Garmin sidecar, and Neon Postgres.
+PathFit is a single-owner, local-first Stoic fitness coach and training control room built for **Option A (All-in-One Apple Silicon Mac mini)** — private **Tailscale Serve** HTTPS, single **Next.js 16** server on loopback, local **SQLite**, optional loopback **Ollama (`qwen3.5:9b`)**, official **Garmin Connect Personal API**, plain-`fetch` **YouTube Data API v3**, and **zero-PHI Web Push PWA** alerts.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  User["Owner (Browser / Mobile)"] -->|HTTPS + Better Auth| Web["web (Next.js 16)\napps/web"]
-  Telegram["Telegram Bot API"] -->|Webhook /eve/v1/telegram| Eve["eve Agent Service\nagent/"]
-  Schedules["Vercel Schedules\n(7 ET cron jobs)"] --> Eve
-  Web -->|"/eve/v1/* (useEveAgent)"| Eve
+  Owner["Owner Devices\n(iOS PWA / Browser)"] -->|"Private WireGuard HTTPS\nTailscale Serve (*.ts.net)"| Web["Next.js 16\n127.0.0.1:3000"]
+  Launchd["macOS launchd\n(every 5 min)"] --> Tick["scripts/pathfit-tick.ts\nDST-aware ET scheduler"]
 
-  Eve --> Gateway["Vercel AI Gateway\n(OIDC or API Key)"]
-  Eve -->|"GARMIN_INTERNAL_URL\n+ X-PathFit-Internal-Secret"| Garmin["garmin (Private FastAPI)\nservices/garmin"]
-  Web -->|"GARMIN_INTERNAL_URL\n+ X-PathFit-Internal-Secret"| Garmin
+  Web --> SQLite[("Local SQLite (WAL)\nchmod 600 outside repo")]
+  Tick --> SQLite
 
-  Web --> Neon["Neon Postgres\n(Drizzle ORM)"]
-  Eve --> Neon
-  Garmin -->|"POST /garmin/tokens\n(encrypted garth dump)"| Neon
+  Web -.->|"Optional loopback phrasing"| Ollama["Local Ollama\n127.0.0.1:11434 (qwen3.5:9b)"]
+  Tick -.->|"Morning / rescue / Sunday only"| Ollama
 
-  Garmin -->|garth OAuth tokens| GarminCloud["Garmin Connect"]
-  Eve -.->|"Optional YOUTUBE_API_KEY"| YouTubeAPI["YouTube Data API v3"]
-  Web -->|"YouTube IFrame API"| YouTubePlayer["YouTube Embed Player"]
+  Web -->|"Keychain API key\nresidential IP fetch"| Garmin["Garmin Connect Personal API"]
+  Tick --> Garmin
+  Tick -.->|"Optional Sunday refresh"| YouTubeAPI["YouTube Data API v3\n(plain fetch)"]
+  Tick -->|"RFC 8291 E2E\nzero-PHI copy only"| WebPush["Web Push PWA\n(push-only sw.js)"]
+  Web -->|"Click-to-load facade\nyoutube-nocookie.com"| YouTubePlayer["YouTube Embed"]
 ```
 
-### Services in `vercel.ts`
+### Key Design Choices
 
-- **`web`** (`framework: "nextjs"`, `root: "apps/web"`): Control Room (`/`), Sign-In (`/sign-in`), 3-stage distraction-free workout player (`/s/[id]`), Better Auth routes (`/api/auth/*`), and internal/owner API routes (`/api/dashboard`, `/api/sessions/*`, `/api/state`, `/api/garmin/*`).
-- **`eve`** (`agent/`, mounted automatically at `/eve/v1/*`): Stoic coaching agent using Vercel AI Gateway (`anthropic/claude-sonnet-4.6` by default), 6 on-demand coaching skills, 5 tools (`garmin_sync`, `benchmarks_db`, `create_session`, `youtube_discover`, `no_reply`), Telegram channel adapter, and 7 `America/New_York` schedules.
-- **`garmin`** (`root: "services/garmin"`, `entrypoint: "main:app"`): **Private** Python FastAPI service with no public top-level route. Reachable only from `web` and `eve` via the `GARMIN_INTERNAL_URL` service binding and protected by `X-PathFit-Internal-Secret`.
+- **Zero public ports, zero cloud DB, zero third-party chat:** The web server binds strictly to `127.0.0.1:3000` and is reached only via Tailscale Serve (`Tailscale-User-Login` matched constant-time against `PATHFIT_OWNER_EMAIL`).
+- **Deterministic rules first:** Coaching decisions live in pure TypeScript (`lib/coaching-rules.ts`, `lib/session-service.ts`). Local Ollama (`qwen3.5:9b`) handles optional calm Stoic phrasing with zero tool privileges and falls back cleanly when offline.
+- **Explicit owner confirmation gate:** Chat proposals for athlete profile, baseline snapshots, 90-day OKRs, and strength benchmarks are quarantined as `pending` until explicitly confirmed via `POST /api/chat/confirm`.
+- **Zero-PHI push alerts:** Web Push payloads contain strictly generic lock-screen-safe copy — never sleep, HRV, weight, injuries, lifts, or session details. `apps/web/public/sw.js` is strictly push-only (zero `fetch` interception and zero `CacheStorage` caching of HTML, API responses, or health data).
+- **Click-to-load YouTube privacy facade:** `/s/[id]` never injects `https://www.youtube.com/iframe_api` or mounts a `youtube-nocookie.com` iframe until you explicitly click **Play Video**.
+- **Secrets outside repo:** Store Garmin, YouTube, and VAPID keys in **macOS Keychain** via `ops/keychain-setup.sh` (env-var fallback exists strictly for Linux dev / automated tests).
 
-## Local Development
+## Quick Start (Local Development)
 
-Requires **Node.js 24+** (required by `eve@1.21.0` CLI and recommended for the Vercel runtime) and **Python 3.11+**.
+Requires **Node.js 22+**.
 
 1. **Install dependencies**
 
@@ -40,178 +41,109 @@ Requires **Node.js 24+** (required by `eve@1.21.0` CLI and recommended for the V
    npm install
    ```
 
-2. **Configure environment variables**
+2. **Configure non-secret local defaults**
+
+   Copy `.env.example` to `.env.local` (or export variables directly in your shell). For local UI development without Tailscale Serve, set `PATHFIT_DEV_BYPASS_AUTH=1` (ignored automatically in production or whenever `APP_BASE_URL` is non-loopback).
+
+3. **Seed starter catalog (6 channels, 28 curated videos)**
 
    ```bash
-   cp .env.example .env.local
+   PATHFIT_DB_PATH="$HOME/.local/share/pathfit-dev/pathfit.db" npm run seed
    ```
 
-   Fill in `DATABASE_URL` (Neon Postgres URL), `BETTER_AUTH_SECRET`, `GARMIN_TOKEN_ENCRYPTION_KEY` (`openssl rand -base64 32`), `PATHFIT_INTERNAL_SECRET`, and any optional keys. For local UI previews without Vercel OAuth, you may set `PATHFIT_DEV_BYPASS_AUTH=1` or enable `PATHFIT_ENABLE_DEV_EMAIL_AUTH=1` / `NEXT_PUBLIC_ENABLE_DEV_EMAIL_AUTH=1` (**must stay `0` in production**).
-
-3. **Push schema and seed starter catalog**
+4. **Start the loopback dev server**
 
    ```bash
-   npm run db:push
-   npm run seed
-   ```
-
-   `npm run seed` runs `npx dotenv -e .env.local -- tsx scripts/seed.ts`, which ensures `app_state` row `id = 1` and idempotently seeds 6 whitelisted YouTube channels and 28 curated videos across all 7 buckets (`warmup`, `cooldown`, `strength`, `cardio`, `mobility`, `core`, `streak_saver`).
-
-4. **Start local dev servers**
-
-   In separate terminals:
-
-   ```bash
-   # eve agent service (/eve/v1/*)
    npm run dev
-
-   # Next.js 16 web app (http://localhost:3000)
-   npm run dev --workspace=apps/web
    ```
 
-   To run the Python Garmin service locally, install `services/garmin/requirements.txt` in a virtualenv, start `uvicorn main:app --app-dir services/garmin --port 8000`, and set `GARMIN_SERVICE_URL=http://localhost:8000` in `.env.local`.
+   Open `http://127.0.0.1:3000`.
 
-5. **Run checks & tests**
+5. **Run tests, typecheck, and production build**
 
    ```bash
    npm test
    npm run typecheck
-   pytest services/garmin/tests
+   npm run build
    ```
 
-   `tests/garmin-dedup.test.ts` runs real Postgres SQL against an in-memory `@electric-sql/pglite` instance, so `npm test` needs no external database.
+   All Vitest suites run against isolated in-memory / scratch SQLite databases with zero external network calls required.
 
-## Vercel Deployment
+## Mac mini Production Deployment
 
-1. **Link project and provision Neon Postgres**
+Full step-by-step setup (Tailscale randomized naming before CT logs, `tailscale serve`, `lsof` loopback check, macOS Firewall, `pmset`, UPS, FileVault pre-boot safety, `age`-encrypted backups, quarterly restore drills, and 30-day rollback) lives in **[`ops/RUNBOOK.md`](ops/RUNBOOK.md)**.
 
-   ```bash
-   vercel link
-   vercel install neon
-   ```
+### High-Level Steps
 
-   This provisions a Neon database and adds `DATABASE_URL` to your Vercel environment.
+1. Set a neutral randomized Tailscale domain (`tailXXXX.ts.net`) and node name (`node-01`) **before** running `tailscale serve --bg http://127.0.0.1:3000`.
+2. Build and seed the SQLite database under `~/Library/Application Support/PathFit/pathfit.db` (`chmod 600` in a `chmod 700` dir outside the repo and iCloud Drive).
+3. Generate Web Push VAPID keys (`npx tsx scripts/generate-vapid.ts`) and store secrets in macOS Keychain (`./ops/keychain-setup.sh`).
+4. Pull Ollama model locally: `OLLAMA_HOST=127.0.0.1:11434 ollama pull qwen3.5:9b`.
+5. Install `ops/launchd/com.pathfit.web.plist` and `ops/launchd/com.pathfit.tick.plist` with placeholders filled (zero secrets inside plists).
 
-2. **Create a Sign in with Vercel OAuth App**
+## Secrets & Configuration
 
-   In your Vercel team/account settings, create an OAuth application with:
-   - **Callback URL**: `https://<domain>/api/auth/callback/vercel` (add `http://localhost:3000/api/auth/callback/vercel` for local OAuth testing)
-   - Copy the generated client ID and secret into `VERCEL_CLIENT_ID` and `VERCEL_CLIENT_SECRET`.
+### macOS Keychain Secrets (Account: `owner`)
 
-3. **Configure Environment Variables**
+| Keychain Service | Linux/Test Env Fallback | Required | Purpose |
+| --- | --- | --- | --- |
+| `pathfit-garmin-key` | `GARMIN_PERSONAL_API_KEY` | Yes (for sync) | Garmin Connect Personal API key (residential IP → 24h in-memory JWT) |
+| `pathfit-youtube-key` | `YOUTUBE_API_KEY` | Optional | YouTube Data API v3 key for Sunday catalog refresh (plain `fetch`) |
+| `pathfit-vapid-public` | `VAPID_PUBLIC_KEY` | Optional | P-256 public key for RFC 8291 Web Push |
+| `pathfit-vapid-private` | `VAPID_PRIVATE_KEY` | Optional | P-256 private key for RFC 8291 Web Push |
 
-   Set the following variables in Vercel (Production & Preview as appropriate):
+### Non-Secret Configuration (`.env.example` / `launchd` plists)
 
-   | Variable | Required | Default / Example | Description |
-   | --- | --- | --- | --- |
-   | `DATABASE_URL` | Yes | *(from `vercel install neon`)* | Neon Postgres connection string |
-   | `AI_GATEWAY_MODEL` | No | `anthropic/claude-sonnet-4.6` | Vercel AI Gateway model identifier |
-   | `AI_GATEWAY_API_KEY` | Local only | *(empty on Vercel)* | Optional locally; Vercel uses OIDC automatically in production |
-   | `BETTER_AUTH_SECRET` | Yes | `openssl rand -base64 32` | Session signing secret for Better Auth |
-   | `BETTER_AUTH_URL` | Yes | `https://<domain>` | Public base URL for Better Auth callbacks |
-   | `VERCEL_CLIENT_ID` | Yes | — | Sign in with Vercel OAuth client ID |
-   | `VERCEL_CLIENT_SECRET` | Yes | — | Sign in with Vercel OAuth client secret |
-   | `ALLOWED_OWNER_EMAIL` | Yes | `you@example.com` | Single owner email allowed to sign up and create sessions (case-insensitive exact match) |
-   | `TELEGRAM_BOT_TOKEN` | Yes | — | Bot token from `@BotFather` |
-   | `TELEGRAM_BOT_USERNAME` | Yes | `pathfit_coach_bot` | Bot handle without leading `@` |
-   | `TELEGRAM_WEBHOOK_SECRET_TOKEN` | Yes | `openssl rand -hex 32` | Shared secret verified on `/eve/v1/telegram` |
-   | `TELEGRAM_ALLOWED_USER_ID` | Yes | Numeric Telegram user ID | Only private messages from this user ID are processed |
-   | `TELEGRAM_CHAT_ID` | Yes | Numeric Telegram chat ID | Destination chat for scheduled dispatches and alerts |
-   | `GARMIN_TOKEN_ENCRYPTION_KEY` | Yes | `openssl rand -base64 32` | 32-byte AES-256-GCM key (44-char base64 or 64-char hex), shared between TS and Python |
-   | `PATHFIT_INTERNAL_SECRET` | Yes | `openssl rand -hex 32` | Shared secret sent as `X-PathFit-Internal-Secret` to the private Garmin service & token endpoints |
-   | `GARMIN_SERVICE_URL` | Local only | `http://localhost:8000` | Optional local override when not running under Vercel Services |
-   | `GARMIN_INTERNAL_URL` | Auto-injected | *(Vercel binding)* | Automatically injected by `vercel.ts` on both `web` and `eve` pointing at private `garmin` |
-   | `YOUTUBE_API_KEY` | Optional | — | YouTube Data API v3 key for weekly catalog refreshes |
-   | `APP_BASE_URL` | Yes | `https://<domain>` | Used in workout session links (`/s/[id]`) sent via Telegram |
-   | `PATHFIT_TZ` | No | `America/New_York` | IANA timezone for dates, weeks, and schedule checks |
-   | `PATHFIT_ENABLE_DEV_EMAIL_AUTH` | No | `0` | Keep `0` in production (enables email/password auth only for local dev) |
-   | `NEXT_PUBLIC_ENABLE_DEV_EMAIL_AUTH` | No | `0` | Keep `0` in production (shows local dev email form on `/sign-in`) |
-   | `PATHFIT_DEV_BYPASS_AUTH` | No | `0` | Keep `0` in production (ignored when `NODE_ENV=production`) |
-
-4. **Push schema, seed database, and deploy**
-
-   ```bash
-   # Pull prod env vars or export DATABASE_URL, then push schema & seed
-   vercel env pull .env.local
-   npm run db:push
-   npm run seed
-
-   # Deploy all 3 Vercel Services
-   vercel deploy --prod
-   ```
-
-## Telegram Bot Setup
-
-1. Message `@BotFather` on Telegram and run `/newbot` to obtain `TELEGRAM_BOT_TOKEN` and `TELEGRAM_BOT_USERNAME`.
-2. Send any message to your new bot, then fetch your numeric `from.id` / `chat.id` via `getUpdates` (e.g. `curl "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates"`) and save them to `TELEGRAM_ALLOWED_USER_ID` and `TELEGRAM_CHAT_ID`.
-3. Register the webhook pointing to the `eve` adapter at `/eve/v1/telegram` with your secret token:
-
-   ```bash
-   curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "url": "https://<domain>/eve/v1/telegram",
-       "secret_token": "'"${TELEGRAM_WEBHOOK_SECRET_TOKEN}"'",
-       "allowed_updates": ["message"]
-     }'
-   ```
-
-   Verify the webhook status with:
-
-   ```bash
-   curl "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getWebhookInfo"
-   ```
-
-## Garmin Connect Token Seed & Re-Auth
-
-Garmin sessions are seeded once locally (so MFA is handled interactively on your machine) and encrypted in Postgres with AES-256-GCM using `GARMIN_TOKEN_ENCRYPTION_KEY`. The Python Garmin service never relies on `~/.garth` disk state on Vercel — it decrypts tokens in memory per request and returns `rotatedEncryptedTokens` whenever `garth` rotates credentials.
-
-1. **One-time seed (requires `PATHFIT_INTERNAL_SECRET` in env or prompt)**
-
-   ```bash
-   python3 scripts/garmin-auth-seed.py --url https://<domain> --sync-now
-   ```
-
-   The script prompts for your Garmin email, password, and MFA code (if challenged), dumps the `garth` session tokens, posts them to `POST https://<domain>/api/garmin/tokens` with `X-PathFit-Internal-Secret`, and immediately triggers `POST https://<domain>/api/garmin/sync` when `--sync-now` is passed.
-
-2. **Re-auth workflow on `needs_reauth` alerts**
-
-   If Garmin returns HTTP `401` or `403`, PathFit sets `app_state.garmin_status = 'needs_reauth'` and sends **at most one Telegram alert per 24 hours** (cooldown tracked via `garmin_needs_reauth_alerted_at`). When alerted, re-run:
-
-   ```bash
-   python3 scripts/garmin-auth-seed.py --url https://<domain> --sync-now
-   ```
-
-   Uploading fresh tokens or completing a successful sync automatically restores `garmin_status = 'connected'` and clears the alert cooldown timestamp.
-
-## Optional YouTube Data API v3 Refresh
-
-PathFit ships with 6 whitelisted channels (Caroline Girvan, Juice & Toya, Heather Robertson, Tom Merrick, FitnessBlender, DanielPT) and 28 curated starter videos across all 7 buckets — no API key is required to run out of the box.
-
-To keep the catalog automatically topped up with recent uploads:
-
-1. Enable **YouTube Data API v3** in Google Cloud Console and create an API key.
-2. Set `YOUTUBE_API_KEY` in Vercel (and `.env.local` for local runs).
-3. The Sunday 6:00 PM ET schedule calls `refreshYouTubeCatalog` automatically, scanning enabled channels in `youtube_channels`, skipping videos under 4 minutes or over 65 minutes, and classifying bucket and difficulty tier (1–3). When `YOUTUBE_API_KEY` is unset, the refresh returns `{ status: "skipped" }` cleanly without failing the Sunday review.
-
-## Schedules & Vercel Hobby Jitter Resilience
-
-All 7 schedules run in `America/New_York`:
-
-| Schedule | Cron (ET) | Purpose |
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| `night-prep` | `30 21 * * *` (9:30 PM) | 1-line next-morning gear prep |
-| `morning-dispatch` | `45 6 * * *` (6:45 AM) | Pulls Garmin sleep/HRV, checks ramp & downgrade rules, creates `/s/[id]`, sends <50-word Stoic dispatch |
-| `five-min-nudge` | `5 7 * * *` (7:05 AM) | Conditional — skipped on rest days, evening deferrals, or completed sessions |
-| `daytime-garmin-sweep` | `30 17 * * *` (5:30 PM) | Silent Garmin sync; alerts on Telegram only when freshly entering `needs_reauth` |
-| `evening-retry` | `45 17 * * *` (5:45 PM) | Staleness-checked Garmin retry + evening win celebration or workout/streak-saver link |
-| `last-call` | `30 20 * * *` (8:30 PM) | Conditional — skipped if already active >=15 min, completed, or rest day |
-| `sunday-review` | `0 18 * * 0` (Sun 6:00 PM) | Optional YouTube catalog refresh + weekly WHO grade, OKR pacing, and plateau review |
+| `PATHFIT_OWNER_EMAIL` | — | Exact lowercase match against `Tailscale-User-Login` (fail-closed) |
+| `APP_BASE_URL` | `http://127.0.0.1:3000` | Private `https://node-01.tailXXXX.ts.net` URL in production |
+| `PATHFIT_TZ` | `America/New_York` | IANA timezone for DST-aware schedules and training weeks |
+| `PATHFIT_DB_PATH` | `~/Library/Application Support/PathFit/pathfit.db` | Local SQLite DB file path |
+| `GARMIN_KEY_EXPIRES_AT` | — | `YYYY-MM-DD` date driving 14-day pre-expiry key rotation reminders |
+| `PATHFIT_LLM_MODE` | `ollama` (dev fallback: `none`) | `ollama` or `none` (deterministic Stoic copy only) |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Strictly loopback-only Ollama endpoint |
+| `OLLAMA_MODEL` | `qwen3.5:9b` | Local Ollama model for zero-tool phrasing |
+| `PATHFIT_NOTIFIER` | `none` | `none` or `webpush` |
+| `VAPID_SUBJECT` | `mailto:owner@localhost` | Contact URI for Web Push VAPID claims |
+| `PATHFIT_DEV_BYPASS_AUTH` | `0` | Must stay `0` in production (loopback + non-prod only) |
 
-### Handling Vercel Hobby 15-Minute Schedule Jitter
+## DST-Aware `launchd` Schedule (`scripts/pathfit-tick.ts`)
 
-On the Vercel Hobby plan, cron executions can jitter by up to ±15 minutes. To prevent the evening check-in from acting on stale Garmin telemetry if the 5:30 PM sweep fires late or overlaps:
+`com.pathfit.tick` invokes `scripts/pathfit-tick.ts` every 5 minutes (`StartInterval = 300`). Each slot is claimed atomically in SQLite `schedule_runs` using composite primary key `(schedule_id, local_date)` so retries never duplicate workouts or notifications.
 
-1. **`daytime-garmin-sweep` (5:30 PM ET)** runs `syncGarminDaily` silently in the background and stamps `app_state.last_garmin_sync_at`.
-2. **`evening-retry` (5:45 PM ET)** checks `isGarminSyncStale(appState.lastGarminSyncAt, now, 30)` before messaging. If the last successful sync is missing or older than 30 minutes, it executes `syncGarminDaily` inline first so evening workout vs. daytime-win logic always sees fresh Garmin data.
-3. Because Garmin ingestion is idempotent on `garmin_activity_id` and deduplicates against completed YouTube logs within ±45 minutes, overlapping or retried syncs never create duplicate rows or double-count weekly strength sessions.
+| Slot | Window (`America/New_York`) | LLM Call? | Behavior |
+| --- | --- | --- | --- |
+| `morning_dispatch` | `06:45–07:04` | Optional | Syncs Garmin if stale, creates morning `/s/[id]`, sends generic `morning_ready` push; skips rest days |
+| `five_min_nudge` | `07:05–07:59` | Never | Conditional zero-PHI reminder only when today's scheduled session is still pending |
+| `daytime_sweep` | `17:30–17:44` | Never | Silent Garmin sync; emits at most one `garmin_reauth` push per 24h on auth failure |
+| `evening_retry` | `17:45–19:59` | Rescue only | Sends `evening_win` (0 LLM) if already active >= 15 min; skips rest days; otherwise creates evening + 10m streak-saver |
+| `last_call` | `20:30–21:29` | Never | Conditional 10m streak-saver push if day is not won and not a rest day |
+| `night_prep` | `21:30–22:59` | Never | Deterministic 1-line gear staging note + generic `night_prep` push |
+| `sunday_review` | Sun `18:00–21:00` | Optional | Optional YouTube refresh + WHO grade, OKR pacing, and per-exercise progressive overload review |
+| `garmin_key_expiry` | Daily `>= 06:45` | Never | Once-per-day zero-PHI alert when `GARMIN_KEY_EXPIRES_AT` is within 14 days |
+
+Manual dry-run:
+
+```bash
+npm run tick -- --dry-run
+npm run tick -- --slot morning_dispatch --now 2026-11-01T11:45:00Z --dry-run
+```
+
+## Security & Privacy Summary
+
+- **Auth & CSRF:** Fail-closed `Tailscale-User-Login` + `Host` check, constant-time SHA-256 comparison, same-origin CSRF (`Sec-Fetch-Site` → `Origin` → `Referer`), `415` JSON check, streaming byte caps (`413`).
+- **Headers & Boundaries:** Hardened CSP, `X-Robots-Tag: noindex, nofollow, noarchive`, `worker-src 'self'`, `Referrer-Policy: strict-origin-when-cross-origin` (prevents YouTube Error 153), `no-store` on `/`, `/s/*`, `/api/*`, and `/sw.js`, plus calm Stoic `error.tsx`, `global-error.tsx`, `not-found.tsx`, `unauthorized.tsx`, and `forbidden.tsx` pages that never leak stack traces, digests, or health data.
+- **Garmin hygiene:** Weight converts grams ÷ `453.59237` → lbs; untrusted Garmin `activityName` is never copied into `activity_logs.trainer_note`; outbound fetches enforce `redirect: "error"`, byte caps, timeouts, and 5-minute sync cooldowns.
+- **Backups:** Use `ops/backup.sh.template` (`sqlite3 .backup` + `PRAGMA integrity_check;` + client-side `age -r` encryption → optional Cloudflare R2 via `rclone`) alongside encrypted Time Machine.
+
+## Scripts
+
+- `npm run dev` — start Next.js 16 dev server (`apps/web`)
+- `npm run build` — build production Next.js 16 bundle
+- `npm run start` — start production server bound strictly to `127.0.0.1:3000`
+- `npm run typecheck` — run root and `apps/web` TypeScript checks
+- `npm test` — run Vitest unit and integration test suites
+- `npm run seed` — idempotently seed starter YouTube catalog and `app_state`
+- `npm run tick` — run `scripts/pathfit-tick.ts` once
+- `npm run db:push` — push Drizzle SQLite schema

@@ -12,7 +12,10 @@ import {
   workoutSessions,
   youtubeChannels,
 } from "../db/schema";
-import { SEED_CHANNELS, SEED_VIDEOS } from "../db/seed";
+import {
+  getActiveMinutesForDate,
+  recalculateWeeklyStrengthCount,
+} from "./activity-stats";
 import {
   addDaysToIsoDate,
   computeNextStreak,
@@ -20,15 +23,12 @@ import {
   evaluateProgressiveOverload,
   getEasternDateString,
   isGarminSyncStale,
+  isValidIsoCalendarDate,
   selectMorningModality,
   type MorningModalityDecision,
   type OkrPacingResult,
   type ProgressiveOverloadDecision,
 } from "./coaching-rules";
-import {
-  getActiveMinutesForDate,
-  recalculateWeeklyStrengthCount,
-} from "./garmin-client";
 
 export type VideoRow = typeof videos.$inferSelect;
 export type SessionRow = typeof workoutSessions.$inferSelect;
@@ -39,6 +39,8 @@ export type BenchmarkRow = typeof benchmarks.$inferSelect;
 export type BaselineRow = typeof baselineSnapshots.$inferSelect;
 export type ChannelRow = typeof youtubeChannels.$inferSelect;
 
+export type SessionSlot = "morning" | "evening" | "last_call" | "manual" | "chat";
+
 export interface HydratedSession extends SessionRow {
   warmupVideo: VideoRow | null;
   mainVideos: VideoRow[];
@@ -48,6 +50,7 @@ export interface HydratedSession extends SessionRow {
 
 export interface CreateWorkoutSessionInput {
   scheduledDate?: string;
+  slot?: SessionSlot | null;
   skillUsed: string;
   warmupVideoId?: string | null;
   mainVideoIds: string[];
@@ -80,7 +83,6 @@ export interface ManualActivityInput {
 }
 
 export interface DashboardSummary {
-  isDemo: boolean;
   todayEt: string;
   appState: typeof appState.$inferSelect;
   garminSyncStale: boolean;
@@ -111,10 +113,10 @@ function inferCategoryFromSkill(
   return "other";
 }
 
-async function hydrateSession(
+function hydrateSessionSync(
   db: PathFitDb,
   sessionRow: SessionRow
-): Promise<HydratedSession> {
+): HydratedSession {
   const videoIds = Array.from(
     new Set(
       [
@@ -127,7 +129,7 @@ async function hydrateSession(
 
   const fetched =
     videoIds.length > 0
-      ? await db.select().from(videos).where(inArray(videos.id, videoIds))
+      ? db.select().from(videos).where(inArray(videos.id, videoIds)).all()
       : [];
 
   const byId = new Map(fetched.map((v) => [v.id, v]));
@@ -155,166 +157,243 @@ async function hydrateSession(
   };
 }
 
+/**
+ * Validates that every explicitly supplied video ID exists in the `videos` table (W-16c).
+ * Returns the list of missing IDs (empty when all exist).
+ */
+export function findMissingVideoIds(
+  db: PathFitDb,
+  ids: Array<string | null | undefined>
+): string[] {
+  const uniqueIds = Array.from(
+    new Set(ids.filter((id): id is string => Boolean(id && id.trim())))
+  );
+  if (uniqueIds.length === 0) {
+    return [];
+  }
+  const existing = db
+    .select({ id: videos.id })
+    .from(videos)
+    .where(inArray(videos.id, uniqueIds))
+    .all();
+  const existingSet = new Set(existing.map((r) => r.id));
+  return uniqueIds.filter((id) => !existingSet.has(id));
+}
+
+/**
+ * Returns catalog videos whose channelName does not match any disabled
+ * `youtube_channels` row (`enabled = false`, case-insensitive trimmed).
+ */
+export function listEnabledChannelVideos(db: PathFitDb): VideoRow[] {
+  const disabledChannelNames = new Set(
+    db
+      .select({ channelName: youtubeChannels.channelName })
+      .from(youtubeChannels)
+      .where(eq(youtubeChannels.enabled, false))
+      .all()
+      .map((c) => c.channelName.trim().toLowerCase())
+  );
+  return db
+    .select()
+    .from(videos)
+    .all()
+    .filter(
+      (v) => !disabledChannelNames.has(v.channelName.trim().toLowerCase())
+    );
+}
+
 export async function createWorkoutSession(
   db: PathFitDb,
   input: CreateWorkoutSessionInput
 ): Promise<HydratedSession> {
   const id = `sess-${randomUUID()}`;
   const scheduledDate = input.scheduledDate ?? getEasternDateString();
+  if (!isValidIsoCalendarDate(scheduledDate)) {
+    throw new Error("Invalid scheduledDate");
+  }
 
-  const [created] = await db
+  const missing = findMissingVideoIds(db, [
+    input.warmupVideoId,
+    ...input.mainVideoIds,
+    input.cooldownVideoId,
+  ]);
+  if (missing.length > 0) {
+    throw new Error("One or more referenced video IDs do not exist");
+  }
+
+  const created = db
     .insert(workoutSessions)
     .values({
       id,
       scheduledDate,
+      slot: input.slot ?? null,
       skillUsed: input.skillUsed,
       warmupVideoId: input.warmupVideoId ?? null,
       mainVideoIdsJson: input.mainVideoIds,
       cooldownVideoId: input.cooldownVideoId ?? null,
       status: input.status ?? "pending",
     })
-    .returning();
+    .returning()
+    .get();
 
-  return hydrateSession(db, created);
+  return hydrateSessionSync(db, created);
 }
 
 export async function getSessionWithVideos(
   db: PathFitDb,
   sessionId: string
 ): Promise<HydratedSession | null> {
-  const [row] = await db
+  const row = db
     .select()
     .from(workoutSessions)
     .where(eq(workoutSessions.id, sessionId))
-    .limit(1);
+    .get();
 
   if (!row) {
     return null;
   }
 
-  return hydrateSession(db, row);
+  return hydrateSessionSync(db, row);
 }
 
+/**
+ * Atomically completes a workout session (idempotent: preserves existing completedAt
+ * and does not duplicate activity logs or double-count streak/ramp/strength).
+ * Uses a synchronous better-sqlite3 transaction.
+ */
 export async function completeSessionWithDebrief(
   db: PathFitDb,
   sessionId: string,
   debrief: CompleteSessionDebriefInput = {}
 ) {
-  const existing = await getSessionWithVideos(db, sessionId);
-  if (!existing) {
-    throw new Error(`Workout session not found: ${sessionId}`);
-  }
+  return db.transaction((tx) => {
+    const row = tx
+      .select()
+      .from(workoutSessions)
+      .where(eq(workoutSessions.id, sessionId))
+      .get();
 
-  if (existing.status === "completed") {
-    const state = await ensureAppStateRow(db);
-    return {
-      session: existing,
-      alreadyCompleted: true,
-      appState: state,
-    };
-  }
+    if (!row) {
+      throw new Error(`Workout session not found: ${sessionId}`);
+    }
 
-  const completedAt = debrief.completedAt ?? new Date();
-  const state = await ensureAppStateRow(db);
+    const existing = hydrateSessionSync(tx as unknown as PathFitDb, row);
 
-  await db
-    .update(workoutSessions)
-    .set({
-      status: "completed",
-      completedAt,
-    })
-    .where(eq(workoutSessions.id, sessionId));
+    if (existing.status === "completed") {
+      const state = ensureAppStateRow(tx as unknown as PathFitDb);
+      return {
+        session: existing,
+        alreadyCompleted: true,
+        activityLog: null,
+        benchmark: null,
+        appState: state,
+      };
+    }
 
-  const playedVideoIds = Array.from(
-    new Set(
-      [
-        existing.warmupVideoId,
-        ...existing.mainVideoIdsJson,
-        existing.cooldownVideoId,
-      ].filter((id): id is string => Boolean(id))
-    )
-  );
-  if (playedVideoIds.length > 0) {
-    await db
-      .update(videos)
-      .set({ lastPlayedAt: completedAt })
-      .where(inArray(videos.id, playedVideoIds));
-  }
+    const completedAt = debrief.completedAt ?? new Date();
+    const state = ensureAppStateRow(tx as unknown as PathFitDb);
 
-  const durationSec =
-    debrief.durationSecOverride ??
-    (existing.totalDurationSec > 0 ? existing.totalDurationSec : 300);
-  const category =
-    debrief.categoryOverride ?? inferCategoryFromSkill(existing.skillUsed);
-  const startedAt = new Date(completedAt.getTime() - durationSec * 1000);
-
-  const [activityLog] = await db
-    .insert(activityLogs)
-    .values({
-      id: `log-yt-${randomUUID()}`,
-      localDate: existing.scheduledDate,
-      startedAt,
-      source: "youtube",
-      category,
-      durationSec,
-      rpe: debrief.rpe ?? null,
-      sessionId: existing.id,
-      trainerNote: debrief.trainerNote ?? null,
-    })
-    .returning();
-
-  let benchmarkRow: BenchmarkRow | null = null;
-  if (debrief.benchmark) {
-    const [insertedBench] = await db
-      .insert(benchmarks)
-      .values({
-        id: `bench-${randomUUID()}`,
-        recordedAt: existing.scheduledDate,
-        category: debrief.benchmark.category,
-        exerciseName: debrief.benchmark.exerciseName,
-        metricValue: debrief.benchmark.metricValue,
-        reps: debrief.benchmark.reps ?? null,
-        rpe: debrief.benchmark.rpe ?? debrief.rpe ?? null,
-        source: "player",
+    tx.update(workoutSessions)
+      .set({
+        status: "completed",
+        completedAt,
       })
-      .returning();
-    benchmarkRow = insertedBench;
-  }
+      .where(eq(workoutSessions.id, sessionId))
+      .run();
 
-  const weeklyStrengthCount = await recalculateWeeklyStrengthCount(
-    db,
-    completedAt
-  );
-  const streak = computeNextStreak(state, existing.scheduledDate, true);
-  const nextRampCount =
-    state.rampModeEnabled && state.rampCompletedMornings < 7
-      ? state.rampCompletedMornings + 1
-      : state.rampCompletedMornings;
+    const playedVideoIds = Array.from(
+      new Set(
+        [
+          existing.warmupVideoId,
+          ...existing.mainVideoIdsJson,
+          existing.cooldownVideoId,
+        ].filter((id): id is string => Boolean(id))
+      )
+    );
+    if (playedVideoIds.length > 0) {
+      tx.update(videos)
+        .set({ lastPlayedAt: completedAt })
+        .where(inArray(videos.id, playedVideoIds))
+        .run();
+    }
 
-  const [updatedState] = await db
-    .update(appState)
-    .set({
-      weeklyStrengthCount,
-      rampCompletedMornings: nextRampCount,
-      currentStreak: streak.currentStreak,
-      longestStreak: streak.longestStreak,
-      streakFreezes: streak.streakFreezes,
-      lastActiveDate: streak.lastActiveDate,
-    })
-    .where(eq(appState.id, 1))
-    .returning();
+    const durationSec =
+      debrief.durationSecOverride ??
+      (existing.totalDurationSec > 0 ? existing.totalDurationSec : 300);
+    const category =
+      debrief.categoryOverride ?? inferCategoryFromSkill(existing.skillUsed);
+    const startedAt = new Date(completedAt.getTime() - durationSec * 1000);
 
-  return {
-    session: {
-      ...existing,
-      status: "completed" as const,
-      completedAt,
-    },
-    alreadyCompleted: false,
-    activityLog,
-    benchmark: benchmarkRow,
-    appState: updatedState,
-  };
+    const activityLog = tx
+      .insert(activityLogs)
+      .values({
+        id: `log-yt-${randomUUID()}`,
+        localDate: existing.scheduledDate,
+        startedAt,
+        source: "youtube",
+        category,
+        durationSec,
+        rpe: debrief.rpe ?? null,
+        sessionId: existing.id,
+        trainerNote: debrief.trainerNote ?? null,
+      })
+      .returning()
+      .get();
+
+    let benchmarkRow: BenchmarkRow | null = null;
+    if (debrief.benchmark) {
+      benchmarkRow = tx
+        .insert(benchmarks)
+        .values({
+          id: `bench-${randomUUID()}`,
+          recordedAt: existing.scheduledDate,
+          category: debrief.benchmark.category,
+          exerciseName: debrief.benchmark.exerciseName,
+          metricValue: debrief.benchmark.metricValue,
+          reps: debrief.benchmark.reps ?? null,
+          rpe: debrief.benchmark.rpe ?? debrief.rpe ?? null,
+          source: "player",
+        })
+        .returning()
+        .get();
+    }
+
+    const weeklyStrengthCount = recalculateWeeklyStrengthCount(
+      tx as unknown as PathFitDb,
+      completedAt
+    );
+    const streak = computeNextStreak(state, existing.scheduledDate, true);
+    const nextRampCount =
+      state.rampModeEnabled && state.rampCompletedMornings < 7
+        ? state.rampCompletedMornings + 1
+        : state.rampCompletedMornings;
+
+    const updatedState = tx
+      .update(appState)
+      .set({
+        weeklyStrengthCount,
+        rampCompletedMornings: nextRampCount,
+        currentStreak: streak.currentStreak,
+        longestStreak: streak.longestStreak,
+        streakFreezes: streak.streakFreezes,
+        lastActiveDate: streak.lastActiveDate,
+      })
+      .where(eq(appState.id, 1))
+      .returning()
+      .get();
+
+    return {
+      session: {
+        ...existing,
+        status: "completed" as const,
+        completedAt,
+      },
+      alreadyCompleted: false,
+      activityLog,
+      benchmark: benchmarkRow,
+      appState: updatedState,
+    };
+  });
 }
 
 export async function logManualActivity(
@@ -323,87 +402,119 @@ export async function logManualActivity(
 ) {
   const now = new Date();
   const localDate = input.localDate ?? getEasternDateString(now);
+  if (!isValidIsoCalendarDate(localDate)) {
+    throw new Error("Invalid localDate");
+  }
+
   const startedAt =
     input.startedAt === undefined || input.startedAt === null
       ? null
       : input.startedAt instanceof Date
         ? input.startedAt
-        : new Date(input.startedAt);
+        : Number.isFinite(Date.parse(input.startedAt))
+          ? new Date(input.startedAt)
+          : null;
 
-  const [log] = await db
-    .insert(activityLogs)
-    .values({
-      id: `log-man-${randomUUID()}`,
-      localDate,
-      startedAt,
-      source: "manual",
-      category: input.category,
-      durationSec: input.durationSec,
-      rpe: input.rpe ?? null,
-      trainerNote: input.trainerNote ?? null,
-    })
-    .returning();
+  return db.transaction((tx) => {
+    const log = tx
+      .insert(activityLogs)
+      .values({
+        id: `log-man-${randomUUID()}`,
+        localDate,
+        startedAt,
+        source: "manual",
+        category: input.category,
+        durationSec: input.durationSec,
+        rpe: input.rpe ?? null,
+        trainerNote: input.trainerNote ?? null,
+      })
+      .returning()
+      .get();
 
-  const state = await ensureAppStateRow(db);
-  const weeklyStrengthCount = await recalculateWeeklyStrengthCount(db, now);
-  const todayMins = await getActiveMinutesForDate(db, localDate);
-  const streak = computeNextStreak(state, localDate, todayMins >= 15);
+    const state = ensureAppStateRow(tx as unknown as PathFitDb);
+    const weeklyStrengthCount = recalculateWeeklyStrengthCount(
+      tx as unknown as PathFitDb,
+      now
+    );
+    const todayMins = getActiveMinutesForDate(
+      tx as unknown as PathFitDb,
+      localDate
+    );
+    const streak = computeNextStreak(state, localDate, todayMins >= 15);
 
-  const [updatedState] = await db
-    .update(appState)
-    .set({
-      weeklyStrengthCount,
-      currentStreak: streak.currentStreak,
-      longestStreak: streak.longestStreak,
-      streakFreezes: streak.streakFreezes,
-      lastActiveDate: streak.lastActiveDate,
-    })
-    .where(eq(appState.id, 1))
-    .returning();
+    const updatedState = tx
+      .update(appState)
+      .set({
+        weeklyStrengthCount,
+        currentStreak: streak.currentStreak,
+        longestStreak: streak.longestStreak,
+        streakFreezes: streak.streakFreezes,
+        lastActiveDate: streak.lastActiveDate,
+      })
+      .where(eq(appState.id, 1))
+      .returning()
+      .get();
 
-  return { log, appState: updatedState };
+    return { log, appState: updatedState };
+  });
 }
 
 export async function deferToEvening(
   db: PathFitDb,
   dateEt: string = getEasternDateString()
 ) {
-  await ensureAppStateRow(db);
-  const [updatedState] = await db
-    .update(appState)
-    .set({ deferredToEveningDate: dateEt })
-    .where(eq(appState.id, 1))
-    .returning();
-
-  const pendingSessions = await db
-    .select({ id: workoutSessions.id, status: workoutSessions.status })
-    .from(workoutSessions)
-    .where(eq(workoutSessions.scheduledDate, dateEt));
-
-  for (const s of pendingSessions) {
-    if (s.status === "pending") {
-      await db
-        .update(workoutSessions)
-        .set({ status: "deferred_evening" })
-        .where(eq(workoutSessions.id, s.id));
-    }
+  if (!isValidIsoCalendarDate(dateEt)) {
+    throw new Error("Invalid dateEt");
   }
 
-  return { deferredToEveningDate: dateEt, appState: updatedState };
+  return db.transaction((tx) => {
+    ensureAppStateRow(tx as unknown as PathFitDb);
+    const updatedState = tx
+      .update(appState)
+      .set({ deferredToEveningDate: dateEt })
+      .where(eq(appState.id, 1))
+      .returning()
+      .get();
+
+    const pendingSessions = tx
+      .select({ id: workoutSessions.id, status: workoutSessions.status })
+      .from(workoutSessions)
+      .where(eq(workoutSessions.scheduledDate, dateEt))
+      .all();
+
+    // Only transition pending sessions; never downgrade completed or skipped sessions.
+    for (const s of pendingSessions) {
+      if (s.status === "pending") {
+        tx.update(workoutSessions)
+          .set({ status: "deferred_evening", completedAt: null })
+          .where(eq(workoutSessions.id, s.id))
+          .run();
+      }
+    }
+
+    return { deferredToEveningDate: dateEt, appState: updatedState };
+  });
 }
 
 export async function markRestDay(
   db: PathFitDb,
   dateEt: string = getEasternDateString()
 ) {
-  await ensureAppStateRow(db);
-  const [updatedState] = await db
-    .update(appState)
-    .set({ restDayDate: dateEt })
-    .where(eq(appState.id, 1))
-    .returning();
+  if (!isValidIsoCalendarDate(dateEt)) {
+    throw new Error("Invalid dateEt");
+  }
 
-  return { restDayDate: dateEt, appState: updatedState };
+  return db.transaction((tx) => {
+    ensureAppStateRow(tx as unknown as PathFitDb);
+    const updatedState = tx
+      .update(appState)
+      .set({ restDayDate: dateEt })
+      .where(eq(appState.id, 1))
+      .returning()
+      .get();
+
+    return { restDayDate: dateEt, appState: updatedState };
+  });
 }
 
 export async function getDashboardSummary(
@@ -411,52 +522,61 @@ export async function getDashboardSummary(
   now: Date = new Date()
 ): Promise<DashboardSummary> {
   const todayEt = getEasternDateString(now);
-  const state = await ensureAppStateRow(db);
+  const state = ensureAppStateRow(db);
 
-  const [latestBaseline] = await db
+  const latestBaseline = db
     .select()
     .from(baselineSnapshots)
     .orderBy(desc(baselineSnapshots.capturedAt))
-    .limit(1);
+    .limit(1)
+    .get();
 
-  const todaySessionRows = await db
+  const todaySessionRow = db
     .select()
     .from(workoutSessions)
     .where(eq(workoutSessions.scheduledDate, todayEt))
     .orderBy(desc(workoutSessions.createdAt))
-    .limit(1);
+    .limit(1)
+    .get();
 
-  const todaySession = todaySessionRows[0]
-    ? await hydrateSession(db, todaySessionRows[0])
+  const todaySession = todaySessionRow
+    ? hydrateSessionSync(db, todaySessionRow)
     : null;
 
-  const recentSessions = await db
+  const recentSessions = db
     .select({ skillUsed: workoutSessions.skillUsed })
     .from(workoutSessions)
-    .orderBy(desc(workoutSessions.scheduledDate), desc(workoutSessions.createdAt))
-    .limit(5);
+    .orderBy(
+      desc(workoutSessions.scheduledDate),
+      desc(workoutSessions.createdAt)
+    )
+    .limit(5)
+    .all();
 
   const sinceDate = addDaysToIsoDate(todayEt, -14);
-  const recentLogs = await db
+  const recentLogs = db
     .select()
     .from(activityLogs)
     .where(gte(activityLogs.localDate, sinceDate))
-    .orderBy(desc(activityLogs.localDate));
+    .orderBy(desc(activityLogs.localDate))
+    .all();
 
-  const recentBenchmarks = await db
+  const recentBenchmarks = db
     .select()
     .from(benchmarks)
     .orderBy(desc(benchmarks.recordedAt))
-    .limit(20);
+    .limit(20)
+    .all();
 
-  const objectiveRows = await db
+  const objectiveRows = db
     .select()
     .from(objectives)
-    .where(eq(objectives.status, "active"));
+    .where(eq(objectives.status, "active"))
+    .all();
 
   const krRows =
     objectiveRows.length > 0
-      ? await db
+      ? db
           .select()
           .from(keyResults)
           .where(
@@ -465,6 +585,7 @@ export async function getDashboardSummary(
               objectiveRows.map((o) => o.id)
             )
           )
+          .all()
       : [];
 
   const krsByObj = new Map<string, KeyResultRow[]>();
@@ -492,6 +613,7 @@ export async function getDashboardSummary(
     weeklyIntensityMins: state.weeklyIntensityMins,
     weeklyStrengthCount: state.weeklyStrengthCount,
     recentSkills: recentSessions.map((s) => s.skillUsed),
+    recentBuckets: recentLogs.map((l) => l.category),
     targetWeeklyIntensityMins:
       state.athleteProfileJson?.targetWeeklyIntensityMins ?? 150,
     targetWeeklyStrengthCount:
@@ -505,11 +627,10 @@ export async function getDashboardSummary(
     recentLogs.map((l) => l.trainerNote).filter((n): n is string => Boolean(n))
   );
 
-  const channels = await db.select().from(youtubeChannels);
-  const allVideos = await db.select({ id: videos.id }).from(videos);
+  const channels = db.select().from(youtubeChannels).all();
+  const allVideos = db.select({ id: videos.id }).from(videos).all();
 
   return {
-    isDemo: false,
     todayEt,
     appState: state,
     garminSyncStale: isGarminSyncStale(state.lastGarminSyncAt, now),
@@ -522,171 +643,5 @@ export async function getDashboardSummary(
     recentBenchmarks,
     channels,
     videoCount: allVideos.length,
-  };
-}
-
-/**
- * Non-production demo dashboard fallback when DATABASE_URL is unset locally.
- * Reuses SEED_CHANNELS and SEED_VIDEOS so the UI renders realistically without a DB.
- */
-export function buildDemoDashboardSummary(
-  now: Date = new Date()
-): DashboardSummary {
-  const todayEt = getEasternDateString(now);
-  const yesterdayEt = addDaysToIsoDate(todayEt, -1);
-
-  const warmupRow = SEED_VIDEOS.find((v) => v.bucket === "warmup");
-  const mainRow = SEED_VIDEOS.find((v) => v.bucket === "streak_saver");
-  const cooldownRow = SEED_VIDEOS.find((v) => v.bucket === "cooldown");
-
-  const toVideoRow = (v: (typeof SEED_VIDEOS)[number]): VideoRow => ({
-    id: v.id,
-    youtubeId: v.youtubeId,
-    channelName: v.channelName,
-    title: v.title,
-    bucket: v.bucket,
-    difficultyTier: v.difficultyTier ?? 1,
-    durationSec: v.durationSec,
-    lastPlayedAt: null,
-  });
-
-  const warmupVideo = warmupRow ? toVideoRow(warmupRow) : null;
-  const mainVideos = mainRow ? [toVideoRow(mainRow)] : [];
-  const cooldownVideo = cooldownRow ? toVideoRow(cooldownRow) : null;
-
-  const demoState: typeof appState.$inferSelect = {
-    id: 1,
-    rampModeEnabled: true,
-    rampCompletedMornings: 3,
-    deferredToEveningDate: null,
-    restDayDate: null,
-    currentStreak: 3,
-    longestStreak: 3,
-    streakFreezes: 0,
-    lastActiveDate: yesterdayEt,
-    weeklyIntensityMins: 68,
-    weeklyStrengthCount: 1,
-    garminStatus: "unconfigured",
-    garminNeedsReauthAlertedAt: null,
-    lastGarminSyncAt: null,
-    lastOvernightSleepHours: 7.4,
-    lastOvernightHrv: 58,
-    baselineHrv: 56,
-    athleteProfileJson: {
-      name: "Demo Athlete",
-      goalsSummary: "Build a rock-solid morning habit and hit WHO weekly targets.",
-      preferredStartTimeEt: "07:00",
-      targetWeeklyIntensityMins: 150,
-      targetWeeklyStrengthCount: 2,
-    },
-  };
-
-  const demoObjective: ObjectiveRow = {
-    id: "obj-demo-1",
-    title: "Lock in the 12-Week Morning Habit",
-    startDate: addDaysToIsoDate(todayEt, -21),
-    targetDate: addDaysToIsoDate(todayEt, 63),
-    status: "active",
-  };
-
-  const demoKrs: KeyResultRow[] = [
-    {
-      id: "kr-demo-who",
-      objectiveId: demoObjective.id,
-      metricType: "who_minutes",
-      label: "Weekly WHO Intensity Minutes",
-      baselineValue: 40,
-      currentValue: 68,
-      targetValue: 150,
-      unit: "mins",
-      source: "garmin",
-    },
-    {
-      id: "kr-demo-streak",
-      objectiveId: demoObjective.id,
-      metricType: "streak_days",
-      label: "Morning Streak",
-      baselineValue: 0,
-      currentValue: 3,
-      targetValue: 30,
-      unit: "days",
-      source: "manual",
-    },
-  ];
-
-  const todaySession: HydratedSession = {
-    id: "sess-demo-today",
-    scheduledDate: todayEt,
-    skillUsed: "streak-saver",
-    warmupVideoId: warmupVideo?.id ?? null,
-    mainVideoIdsJson: mainVideos.map((v) => v.id),
-    cooldownVideoId: cooldownVideo?.id ?? null,
-    status: "pending",
-    completedAt: null,
-    createdAt: now,
-    warmupVideo,
-    mainVideos,
-    cooldownVideo,
-    totalDurationSec:
-      (warmupVideo?.durationSec ?? 0) +
-      mainVideos.reduce((s, v) => s + v.durationSec, 0) +
-      (cooldownVideo?.durationSec ?? 0),
-  };
-
-  return {
-    isDemo: true,
-    todayEt,
-    appState: demoState,
-    garminSyncStale: true,
-    baseline: null,
-    todaySession,
-    recommendation: selectMorningModality({
-      rampModeEnabled: demoState.rampModeEnabled,
-      rampCompletedMornings: demoState.rampCompletedMornings,
-      sleepHours: demoState.lastOvernightSleepHours,
-      hrv: demoState.lastOvernightHrv,
-      baselineHrv: demoState.baselineHrv,
-      weeklyIntensityMins: demoState.weeklyIntensityMins,
-      weeklyStrengthCount: demoState.weeklyStrengthCount,
-    }),
-    overloadSuggestion: evaluateProgressiveOverload(
-      [],
-      demoState.lastOvernightHrv,
-      demoState.baselineHrv,
-      []
-    ),
-    objectives: [
-      {
-        objective: demoObjective,
-        keyResults: demoKrs,
-        pacing: computeOkrPacing(demoObjective, demoKrs, now),
-      },
-    ],
-    recentLogs: [
-      {
-        id: "log-demo-1",
-        localDate: yesterdayEt,
-        startedAt: new Date(now.getTime() - 86_400_000),
-        source: "youtube",
-        category: "strength",
-        durationSec: 1200,
-        rpe: 6,
-        sessionId: null,
-        garminActivityId: null,
-        avgHr: 128,
-        calories: 185,
-        trainerNote: "Demo preview session",
-      },
-    ],
-    recentBenchmarks: [],
-    channels: SEED_CHANNELS.map((c) => ({
-      id: c.id,
-      channelId: c.channelId,
-      channelName: c.channelName,
-      defaultBucket: c.defaultBucket,
-      enabled: c.enabled ?? true,
-      lastRefreshedAt: null,
-    })),
-    videoCount: SEED_VIDEOS.length,
   };
 }

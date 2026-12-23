@@ -5,6 +5,7 @@ import { ensureAppStateRow, getDb } from "../../../../../../db";
 import { appState, youtubeChannels } from "../../../../../../db/schema";
 import { getEasternDateString } from "../../../../../../lib/coaching-rules";
 import {
+  isValidIsoCalendarDate,
   isValidYouTubeChannelId,
   readJsonBodyWithLimit,
 } from "../../../../../../lib/security";
@@ -14,9 +15,7 @@ import {
   markRestDay,
 } from "../../../../../../lib/session-service";
 import { loadSerializedDashboard } from "@/lib/dashboard-loader";
-import { patchDemoState } from "@/lib/demo-store";
 import {
-  isDemoFallbackAllowed,
   logServerError,
   noStoreJson,
   requireOwnerMutation,
@@ -25,6 +24,10 @@ import {
 export const dynamic = "force-dynamic";
 
 const MAX_BODY_BYTES = 32 * 1024;
+
+const isoCalendarDateSchema = z
+  .string()
+  .refine(isValidIsoCalendarDate, "Invalid calendar date");
 
 const bucketSchema = z.enum([
   "strength",
@@ -38,20 +41,16 @@ const bucketSchema = z.enum([
 
 const patchStateSchema = z.object({
   rampModeEnabled: z.boolean().optional(),
-  markRestDay: z
-    .union([z.boolean(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)])
-    .optional(),
-  deferToEvening: z
-    .union([z.boolean(), z.string().regex(/^\d{4}-\d{2}-\d{2}$/)])
-    .optional(),
+  markRestDay: z.union([z.boolean(), isoCalendarDateSchema]).optional(),
+  deferToEvening: z.union([z.boolean(), isoCalendarDateSchema]).optional(),
   logManualActivity: z
     .object({
       category: z.enum(["strength", "cardio", "mobility", "other"]),
-      durationMin: z.number().positive().max(480).optional(),
-      durationSec: z.number().int().positive().max(28800).optional(),
+      durationMin: z.number().min(1).max(480).optional(),
+      durationSec: z.number().int().min(60).max(28800).optional(),
       rpe: z.number().int().min(1).max(10).nullable().optional(),
       trainerNote: z.string().max(1000).nullable().optional(),
-      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      localDate: isoCalendarDateSchema.optional(),
     })
     .optional(),
   toggleChannel: z
@@ -73,8 +72,8 @@ const patchStateSchema = z.object({
 });
 
 export async function PATCH(request: Request) {
-  const auth = await requireOwnerMutation(request);
-  if (!auth.authorized) {
+  const auth = requireOwnerMutation(request);
+  if ("response" in auth) {
     return auth.response;
   }
 
@@ -104,32 +103,24 @@ export async function PATCH(request: Request) {
       }
     : undefined;
 
-  if (isDemoFallbackAllowed()) {
-    const dashboard = patchDemoState({
-      ...input,
-      logManualActivity: normalizedManual,
-    });
-    return noStoreJson(dashboard);
-  }
-
   try {
     const db = getDb();
-    await ensureAppStateRow(db);
+    ensureAppStateRow(db);
     const todayEt = getEasternDateString();
 
     if (typeof input.rampModeEnabled === "boolean") {
-      await db
-        .update(appState)
+      db.update(appState)
         .set({ rampModeEnabled: input.rampModeEnabled })
-        .where(eq(appState.id, 1));
+        .where(eq(appState.id, 1))
+        .run();
     }
 
     if (input.markRestDay !== undefined) {
       if (input.markRestDay === false) {
-        await db
-          .update(appState)
+        db.update(appState)
           .set({ restDayDate: null })
-          .where(eq(appState.id, 1));
+          .where(eq(appState.id, 1))
+          .run();
       } else {
         await markRestDay(
           db,
@@ -140,10 +131,10 @@ export async function PATCH(request: Request) {
 
     if (input.deferToEvening !== undefined) {
       if (input.deferToEvening === false) {
-        await db
-          .update(appState)
+        db.update(appState)
           .set({ deferredToEveningDate: null })
-          .where(eq(appState.id, 1));
+          .where(eq(appState.id, 1))
+          .run();
       } else {
         await deferToEvening(
           db,
@@ -159,15 +150,14 @@ export async function PATCH(request: Request) {
     }
 
     if (input.toggleChannel) {
-      await db
-        .update(youtubeChannels)
+      db.update(youtubeChannels)
         .set({ enabled: input.toggleChannel.enabled })
-        .where(eq(youtubeChannels.id, input.toggleChannel.id));
+        .where(eq(youtubeChannels.id, input.toggleChannel.id))
+        .run();
     }
 
     if (input.addChannel) {
-      await db
-        .insert(youtubeChannels)
+      db.insert(youtubeChannels)
         .values({
           id: `ch-${randomUUID().slice(0, 8)}`,
           channelId: input.addChannel.channelId,
@@ -175,7 +165,8 @@ export async function PATCH(request: Request) {
           defaultBucket: input.addChannel.defaultBucket,
           enabled: true,
         })
-        .onConflictDoNothing({ target: youtubeChannels.channelId });
+        .onConflictDoNothing({ target: youtubeChannels.channelId })
+        .run();
     }
 
     const dashboard = await loadSerializedDashboard();

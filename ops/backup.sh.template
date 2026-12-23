@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+# PathFit v1.0 encrypted SQLite backup template (Option A).
+# Creates a consistent online backup via SQLite's `.backup`, verifies integrity,
+# encrypts client-side with `age` (zero-knowledge), and optionally uploads to
+# Cloudflare R2 via `rclone`. Never stores real buckets or credentials here.
+#
+# Required env vars:
+#   AGE_RECIPIENT   Public `age1...` recipient key (keep private identity offline!)
+#
+# Optional env vars:
+#   DB_PATH         Source SQLite DB (default: ~/Library/Application Support/PathFit/pathfit.db)
+#   BACKUP_DIR      Local destination for encrypted archives (default: ~/Library/Application Support/PathFit/backups)
+#   R2_REMOTE       Optional rclone remote prefix (e.g., r2:your-private-bucket/pathfit)
+
+DB_PATH="${DB_PATH:-${HOME}/Library/Application Support/PathFit/pathfit.db}"
+BACKUP_DIR="${BACKUP_DIR:-${HOME}/Library/Application Support/PathFit/backups}"
+AGE_RECIPIENT="${AGE_RECIPIENT:-}"
+R2_REMOTE="${R2_REMOTE:-}"
+
+if [[ -z "${AGE_RECIPIENT}" ]]; then
+  echo "Error: set AGE_RECIPIENT to your age1... public key." >&2
+  exit 1
+fi
+
+if [[ ! -f "${DB_PATH}" ]]; then
+  echo "Error: SQLite database not found at ${DB_PATH}." >&2
+  exit 1
+fi
+
+for cmd in sqlite3 age; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "Error: required command '${cmd}' not found on PATH." >&2
+    exit 1
+  fi
+done
+
+mkdir -p "${BACKUP_DIR}"
+chmod 700 "${BACKUP_DIR}"
+
+TMPDIR_WORK="$(mktemp -d)"
+cleanup() {
+  rm -rf "${TMPDIR_WORK}"
+}
+trap cleanup EXIT
+
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+SNAP="${TMPDIR_WORK}/pathfit-${STAMP}.db"
+ARCHIVE="${BACKUP_DIR}/pathfit-${STAMP}.db.age"
+
+sqlite3 "${DB_PATH}" ".backup '${SNAP}'"
+
+CHECK="$(sqlite3 "${SNAP}" "PRAGMA integrity_check;")"
+if [[ "${CHECK}" != "ok" ]]; then
+  echo "Error: backup integrity check failed (${CHECK})." >&2
+  exit 1
+fi
+
+age -r "${AGE_RECIPIENT}" -o "${ARCHIVE}" "${SNAP}"
+chmod 600 "${ARCHIVE}"
+
+echo "Encrypted backup written to ${ARCHIVE}"
+
+if [[ -n "${R2_REMOTE}" ]]; then
+  if ! command -v rclone >/dev/null 2>&1; then
+    echo "Error: R2_REMOTE is set but 'rclone' is not installed." >&2
+    exit 1
+  fi
+  # Upload only the client-side age-encrypted archive (zero-knowledge offsite copy).
+  rclone copyto "${ARCHIVE}" "${R2_REMOTE}/pathfit-${STAMP}.db.age"
+  echo "Uploaded encrypted archive to ${R2_REMOTE}/pathfit-${STAMP}.db.age"
+fi

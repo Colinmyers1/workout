@@ -32,12 +32,22 @@ export const metadata: Metadata = {
   title: "PathFit — Stoic Training Control Room",
   description:
     "Calm, data-grounded morning coaching powered by Garmin telemetry, 90-day OKRs, and curated 3-stage follow-along sessions.",
+  manifest: "/manifest.webmanifest",
+  icons: {
+    icon: "/icon.svg",
+    apple: "/apple-touch-icon.png",
+  },
+  appleWebApp: {
+    capable: true,
+    title: "PathFit",
+    statusBarStyle: "default",
+  },
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#F6F4EF",
+  themeColor: "#284B3B",
 };
 
 export default function RootLayout({

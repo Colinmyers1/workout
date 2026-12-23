@@ -9,9 +9,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(
-    "PathFit seed failed:",
-    err instanceof Error ? err.message : err
-  );
+  const errName = err instanceof Error ? err.name : "UnknownError";
+  console.error(`PathFit seed failed (${errName})`);
   process.exit(1);
 });

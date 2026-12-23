@@ -1,192 +1,100 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { betterAuth } from "better-auth";
-import { drizzleAdapter } from "better-auth/adapters/drizzle";
-import { APIError } from "better-auth/api";
-import { nextCookies } from "better-auth/next-js";
-import { getDb } from "../db";
-import * as schema from "../db/schema";
+import { getAllowedOwnerEmail, isDevBypassAuthEnabled } from "./env";
 import {
-  getAllowedOwnerEmail,
-  getInternalSecret,
-  isDevBypassAuthEnabled,
-  isDevEmailAuthEnabled,
-  isHostedOrProductionEnv,
-} from "./env";
+  isAllowedHostHeader,
+  isLoopbackHostname,
+  parseHostHeaderHostname,
+} from "./security";
 
-export interface OwnerSession {
-  userId: string;
+export interface OwnerIdentity {
   email: string;
-  name: string;
+  via: "tailscale" | "dev_bypass";
 }
 
-const MIN_AUTH_SECRET_LENGTH = 32;
-const MIN_INTERNAL_SECRET_LENGTH = 16;
-
-function assertAllowedOwnerEmail(email: string | null | undefined): void {
-  const allowed = getAllowedOwnerEmail();
-  const normalized = email?.trim().toLowerCase() ?? "";
-
-  if (!allowed) {
-    throw new APIError("FORBIDDEN", {
-      message: "ALLOWED_OWNER_EMAIL must be configured.",
-    });
-  }
-
-  if (!normalized || normalized !== allowed) {
-    throw new APIError("FORBIDDEN", {
-      message: "Access is restricted to the configured PathFit owner.",
-    });
-  }
+function sha256Equal(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
 }
 
-function createAuthInstance() {
-  const hostedOrProd = isHostedOrProductionEnv();
-  const secret = process.env.BETTER_AUTH_SECRET?.trim();
-  if (hostedOrProd && (!secret || secret.length < MIN_AUTH_SECRET_LENGTH)) {
-    throw new Error(
-      `BETTER_AUTH_SECRET must be at least ${MIN_AUTH_SECRET_LENGTH} characters in hosted or production environments`
-    );
-  }
-
-  const vercelClientId = process.env.VERCEL_CLIENT_ID?.trim();
-  const vercelClientSecret = process.env.VERCEL_CLIENT_SECRET?.trim();
-  const baseURL = process.env.BETTER_AUTH_URL?.trim() || undefined;
-
-  return betterAuth({
-    baseURL,
-    secret: secret || undefined,
-    database: drizzleAdapter(getDb(), {
-      provider: "pg",
-      schema,
-    }),
-    emailAndPassword: {
-      enabled: isDevEmailAuthEnabled(),
-    },
-    ...(vercelClientId && vercelClientSecret
-      ? {
-          socialProviders: {
-            vercel: {
-              clientId: vercelClientId,
-              clientSecret: vercelClientSecret,
-            },
-          },
-        }
-      : {}),
-    session: {
-      cookieCache: {
-        enabled: true,
-        maxAge: 300,
-      },
-    },
-    advanced: {
-      useSecureCookies: hostedOrProd,
-      defaultCookieAttributes: {
-        httpOnly: true,
-        sameSite: "lax",
-        secure: hostedOrProd,
-      },
-    },
-    databaseHooks: {
-      user: {
-        create: {
-          before: async (userRecord) => {
-            assertAllowedOwnerEmail(userRecord.email);
-            return { data: userRecord };
-          },
-        },
-        update: {
-          before: async (userRecord) => {
-            if (userRecord.email !== undefined) {
-              assertAllowedOwnerEmail(userRecord.email);
-            }
-            return { data: userRecord };
-          },
-        },
-      },
-      session: {
-        create: {
-          before: async (sessionRecord) => {
-            const db = getDb();
-            const [owner] = await db
-              .select({ email: schema.user.email })
-              .from(schema.user)
-              .where(eq(schema.user.id, sessionRecord.userId))
-              .limit(1);
-            assertAllowedOwnerEmail(owner?.email);
-            return { data: sessionRecord };
-          },
-        },
-      },
-    },
-    plugins: [nextCookies()],
-  });
-}
-
-type PathFitAuth = ReturnType<typeof createAuthInstance>;
-
-let cachedAuth: PathFitAuth | null = null;
-
-export function resetAuthForTests(): void {
-  cachedAuth = null;
-}
-
-export function getAuth(): PathFitAuth {
-  if (!cachedAuth) {
-    cachedAuth = createAuthInstance();
-  }
-  return cachedAuth;
-}
-
-export async function verifyOwnerSession(
+/**
+ * Fail-closed Tailscale Serve owner authentication (Option A, replaces Better Auth).
+ *
+ * 1. Validates Host header against strict loopback OR configured APP_BASE_URL host.
+ * 2. Allows dev bypass ONLY when !isHostedOrProductionEnv(), APP_BASE_URL is loopback,
+ *    PATHFIT_DEV_BYPASS_AUTH === "1", AND request Host header is strictly loopback.
+ * 3. Otherwise requires PATHFIT_OWNER_EMAIL configured and constant-time SHA-256 match
+ *    with trimmed/lowercased `Tailscale-User-Login`. Rejects duplicate/comma-joined headers.
+ */
+export function verifyTailscaleOwner(
   headers: Headers
-): Promise<OwnerSession | null> {
-  if (isDevBypassAuthEnabled()) {
+):
+  | { ok: true; owner: OwnerIdentity }
+  | { ok: false; status: 401 | 403; error: string } {
+  const hostHeader = headers.get("host");
+  const configuredBase = process.env.APP_BASE_URL?.trim() || undefined;
+
+  if (hostHeader !== null) {
+    if (!isAllowedHostHeader(hostHeader, configuredBase)) {
+      return { ok: false, status: 403, error: "Invalid Host header" };
+    }
+  }
+
+  // Dev bypass applies ONLY when no explicit Tailscale-User-Login header is supplied,
+  // and Host header is present AND strictly loopback (prevents *.ts.net or missing-Host bypass).
+  if (isDevBypassAuthEnabled() && headers.get("tailscale-user-login") === null) {
+    const hostname = parseHostHeaderHostname(hostHeader);
+    if (hostname && isLoopbackHostname(hostname)) {
+      return {
+        ok: true,
+        owner: {
+          email: getAllowedOwnerEmail() ?? "dev@pathfit.local",
+          via: "dev_bypass",
+        },
+      };
+    }
+  }
+
+  const expectedEmail = getAllowedOwnerEmail();
+  if (!expectedEmail) {
     return {
-      userId: "dev-owner",
-      email: getAllowedOwnerEmail() ?? "dev@pathfit.local",
-      name: "PathFit Dev Owner",
+      ok: false,
+      status: 401,
+      error: "Owner authentication is not configured",
     };
   }
 
-  try {
-    const allowed = getAllowedOwnerEmail();
-    if (!allowed) {
-      return null;
-    }
-
-    const result = await getAuth().api.getSession({ headers });
-    if (!result?.user?.email) {
-      return null;
-    }
-
-    const userEmail = result.user.email.trim().toLowerCase();
-    if (userEmail !== allowed) {
-      return null;
-    }
-
+  const rawLogin = headers.get("tailscale-user-login");
+  if (!rawLogin || !rawLogin.trim()) {
     return {
-      userId: result.user.id,
-      email: userEmail,
-      name: result.user.name,
+      ok: false,
+      status: 401,
+      error: "Unauthorized",
     };
-  } catch {
-    return null;
-  }
-}
-
-export function isInternalSecretValid(request: Request): boolean {
-  const expected = getInternalSecret();
-  if (!expected || expected.length < MIN_INTERNAL_SECRET_LENGTH) {
-    return false;
-  }
-  const provided = request.headers.get("x-pathfit-internal-secret")?.trim();
-  if (!provided) {
-    return false;
   }
 
-  // Hash both sides to fixed 32-byte digests for constant-time comparison across arbitrary lengths.
-  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
-  const providedDigest = createHash("sha256").update(provided, "utf8").digest();
-  return timingSafeEqual(expectedDigest, providedDigest);
+  const normalizedLogin = rawLogin.trim().toLowerCase();
+  if (normalizedLogin.includes(",") || /\s/.test(normalizedLogin)) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Forbidden",
+    };
+  }
+
+  if (!sha256Equal(normalizedLogin, expectedEmail)) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Forbidden",
+    };
+  }
+
+  return {
+    ok: true,
+    owner: {
+      email: expectedEmail,
+      via: "tailscale",
+    },
+  };
 }

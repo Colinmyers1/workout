@@ -1,162 +1,525 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useEveAgent, type EveMessagePart } from "eve/react";
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  Check,
+  ExternalLink,
   Loader2,
   RotateCcw,
   Send,
   Square,
-  Wrench,
   X,
 } from "lucide-react";
+import type { ProposedAction, SerializedChatMessage } from "@/lib/types";
 
-interface CoachChatDrawerProps {
-  open: boolean;
+export interface CoachChatDrawerProps {
+  isOpen: boolean;
   onClose: () => void;
+  onDashboardUpdated: () => Promise<void> | void;
   initialPrompt?: string | null;
   onConsumeInitialPrompt?: () => void;
 }
 
 const QUICK_PROMPTS = [
-  "Run Day-0 Onboarding",
-  "Adjust today for sore shoulders",
-  "Review OKR pacing",
-];
+  "What should I train today based on sleep and HRV?",
+  "Give me a 10-minute streak-saver session",
+  "Move today's workout to tonight",
+  "Run Day-0 onboarding and OKR setup",
+] as const;
 
-function formatError(err: unknown): string {
-  if (!err) return "";
-  if (err instanceof Error) return err.message;
-  if (typeof err === "object" && "message" in err && err.message) {
-    return String((err as { message: unknown }).message);
+const SAFE_SESSION_LINK_RE = /^\/s\/[A-Za-z0-9_-]{4,80}$/;
+
+function createLocalConversationId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return `conv-${crypto.randomUUID()}`;
   }
-  return String(err);
+  return `conv-${Date.now().toString(36)}`;
 }
 
-function toolStateColor(state: string): string {
-  if (state === "completed") return "var(--cypress)";
-  if (state === "failed" || state === "rejected" || state === "cancelled") {
-    return "var(--clay)";
-  }
-  return "var(--ochre)";
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof DOMException && err.name === "AbortError"
+  ) || (err instanceof Error && err.name === "AbortError");
 }
 
-function renderPart(part: EveMessagePart, index: number) {
-  if (part.type === "text") {
-    return (
-      <p key={part.id ?? `text-${index}`}>{part.text}</p>
-    );
+function formatPreviewValue(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "none";
   }
+  if (typeof value === "string") {
+    return value === "" ? "(empty)" : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
 
-  if (part.type === "tool") {
-    if (part.hidden) return null;
-    return (
+function formatActionLabel(type: ProposedAction["type"]): string {
+  switch (type) {
+    case "update_athlete_profile":
+      return "Profile Update";
+    case "save_baseline":
+      return "Baseline Snapshot";
+    case "upsert_okr":
+      return "OKR Draft";
+    case "log_benchmark":
+      return "Benchmark Entry";
+  }
+}
+
+interface ProposalCardProps {
+  messageId: string;
+  action: ProposedAction;
+  status: SerializedChatMessage["actionStatus"];
+  isPendingDecision: boolean;
+  onDecide: (messageId: string, decision: "confirm" | "reject") => void;
+}
+
+function ProposalCard({
+  messageId,
+  action,
+  status,
+  isPendingDecision,
+  onDecide,
+}: ProposalCardProps) {
+  const keys = Array.from(
+    new Set([
+      ...Object.keys(action.before ?? {}),
+      ...Object.keys(action.after),
+    ])
+  );
+
+  const badgeStyle =
+    status === "confirmed"
+      ? { background: "var(--sage-wash)", color: "var(--cypress)" }
+      : status === "rejected"
+        ? { background: "var(--clay-wash)", color: "var(--clay)" }
+        : { background: "var(--ochre-wash)", color: "#7d4716" };
+
+  const statusText =
+    status === "confirmed"
+      ? "Confirmed"
+      : status === "rejected"
+        ? "Rejected"
+        : "Pending approval";
+
+  return (
+    <div
+      style={{
+        marginTop: 10,
+        padding: 12,
+        borderRadius: "var(--radius-sm)",
+        border: "1px solid var(--border)",
+        background: "var(--bg-recessed)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+      }}
+    >
       <div
-        key={part.callId}
-        className="tool-badge"
-        title={`Tool ${part.name} — ${part.state}`}
-      >
-        <span
-          className="pill-dot"
-          style={{ background: toolStateColor(part.state) }}
-        />
-        <Wrench size={11} aria-hidden="true" />
-        <span>{part.label || part.name}</span>
-        <span style={{ opacity: 0.7 }}>{part.state}</span>
-      </div>
-    );
-  }
-
-  if (part.type === "reasoning") {
-    return (
-      <details
-        key={part.id ?? `reason-${index}`}
         style={{
-          fontSize: 12,
-          color: "var(--ink-muted)",
-          marginBottom: 6,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
         }}
       >
-        <summary style={{ cursor: "pointer" }}>Coach notes</summary>
-        <p style={{ marginTop: 4 }}>{part.text}</p>
-      </details>
-    );
-  }
-
-  if (part.type === "interaction") {
-    return (
-      <div
-        key={`inter-${index}`}
-        className="tool-badge"
-        style={{ background: "var(--ochre-wash)", color: "#7d4716" }}
-      >
-        Action requested — open full session to respond.
+        <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>
+          {formatActionLabel(action.type)}
+        </span>
+        <span className="pill" style={badgeStyle}>
+          {statusText}
+        </span>
       </div>
-    );
-  }
 
-  return null;
+      <p style={{ margin: 0, fontSize: 13, fontWeight: 500 }}>
+        {action.summary}
+      </p>
+
+      {keys.length > 0 ? (
+        <div
+          className="mono"
+          style={{
+            fontSize: 11,
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            color: "var(--ink-secondary)",
+            wordBreak: "break-word",
+          }}
+        >
+          {keys.map((key) => {
+            const beforeVal = action.before ? action.before[key] : null;
+            const afterVal = action.after[key];
+            return (
+              <div key={key}>
+                <span style={{ color: "var(--ink-primary)" }}>{key}:</span>{" "}
+                <span>{formatPreviewValue(beforeVal)}</span>
+                {" -> "}
+                <strong style={{ color: "var(--ink-primary)" }}>
+                  {formatPreviewValue(afterVal)}
+                </strong>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {status === "pending" ? (
+        <div style={{ display: "flex", gap: 8, marginTop: 2 }}>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={isPendingDecision}
+            onClick={() => onDecide(messageId, "confirm")}
+          >
+            <Check size={13} aria-hidden="true" />
+            <span>Confirm</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={isPendingDecision}
+            onClick={() => onDecide(messageId, "reject")}
+          >
+            <X size={13} aria-hidden="true" />
+            <span>Reject</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function CoachChatDrawer({
-  open,
+  isOpen,
   onClose,
+  onDashboardUpdated,
   initialPrompt,
   onConsumeInitialPrompt,
 }: CoachChatDrawerProps) {
-  const agent = useEveAgent({
-    followWhile: () => open,
-  });
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<SerializedChatMessage[]>([]);
+  const [createdSessionsByMsg, setCreatedSessionsByMsg] = useState<
+    Record<string, { id: string; url: string }>
+  >({});
   const [draft, setDraft] = useState("");
+  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [isBusy, setIsBusy] = useState(false);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  const hasLoadedHistoryRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const lastConsumedRef = useRef<string | null>(null);
 
+  const abortActiveRequest = useCallback(() => {
+    requestSeqRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
+  // Abort any in-flight request when the drawer closes or unmounts (NEW-4).
   useEffect(() => {
-    if (!open) return;
+    if (!isOpen) {
+      abortActiveRequest();
+      setIsBusy(false);
+      setIsLoadingHistory(false);
+      lastConsumedRef.current = null;
+      return;
+    }
+
     inputRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      abortActiveRequest();
+    };
+  }, [isOpen, onClose, abortActiveRequest]);
+
+  // Load persisted conversation from SQLite once when opened.
+  useEffect(() => {
+    if (!isOpen || hasLoadedHistoryRef.current) return;
+    hasLoadedHistoryRef.current = true;
+
+    let didComplete = false;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+    setIsLoadingHistory(true);
+    setErrorText(null);
+
+    const query = conversationId
+      ? `?conversationId=${encodeURIComponent(conversationId)}`
+      : "";
+
+    void (async () => {
+      try {
+        const res = await fetch(`/api/chat${query}`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as {
+          conversationId: string;
+          messages: SerializedChatMessage[];
+        };
+        if (controller.signal.aborted || seq !== requestSeqRef.current) {
+          if (!didComplete && !abortControllerRef.current) {
+            hasLoadedHistoryRef.current = false;
+          }
+          return;
+        }
+        didComplete = true;
+        if (data.conversationId && data.conversationId !== "default") {
+          setConversationId(data.conversationId);
+        }
+        setMessages(Array.isArray(data.messages) ? data.messages : []);
+      } catch (err) {
+        if (
+          isAbortError(err) ||
+          controller.signal.aborted ||
+          seq !== requestSeqRef.current
+        ) {
+          if (!didComplete && !abortControllerRef.current) {
+            hasLoadedHistoryRef.current = false;
+          }
+          return;
+        }
+        hasLoadedHistoryRef.current = false;
+        setErrorText("Could not load chat history.");
+      } finally {
+        if (seq === requestSeqRef.current) {
+          abortControllerRef.current = null;
+          setIsLoadingHistory(false);
+        }
+      }
+    })();
+
+    return () => {
+      if (abortControllerRef.current === controller) {
+        controller.abort();
+        abortControllerRef.current = null;
+      }
+      if (!didComplete) {
+        hasLoadedHistoryRef.current = false;
+      }
+    };
+  }, [isOpen, conversationId]);
 
   useEffect(() => {
-    if (!open || !initialPrompt) return;
+    if (!isOpen || !initialPrompt) return;
     if (lastConsumedRef.current === initialPrompt) return;
     lastConsumedRef.current = initialPrompt;
     setDraft(initialPrompt);
     onConsumeInitialPrompt?.();
-  }, [open, initialPrompt, onConsumeInitialPrompt]);
+  }, [isOpen, initialPrompt, onConsumeInitialPrompt]);
 
   useEffect(() => {
-    if (!open) {
-      lastConsumedRef.current = null;
-      return;
-    }
+    if (!isOpen) return;
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [open, agent.messages.length, agent.status]);
+  }, [isOpen, messages.length, isBusy]);
 
-  if (!open) return null;
-
-  const isResuming = agent.status === "resuming";
-  const isBusy = agent.status === "busy";
-  const errorText = formatError(agent.error);
+  if (!isOpen) return null;
 
   async function sendPrompt(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || isResuming) return;
-    setDraft("");
-    try {
-      await agent.send(trimmed);
-    } catch {
-      // Handled via agent.error state from useEveAgent
+    if (!trimmed || isBusy || isLoadingHistory) return;
+
+    const activeConvId = conversationId ?? createLocalConversationId();
+    if (!conversationId) {
+      setConversationId(activeConvId);
     }
+
+    const optimisticId = `local-${Date.now()}-${requestSeqRef.current + 1}`;
+    const optimisticUser: SerializedChatMessage = {
+      id: optimisticId,
+      conversationId: activeConvId,
+      role: "user",
+      content: trimmed,
+      proposedAction: null,
+      actionStatus: "none",
+      createdAt: new Date().toISOString(),
+    };
+
+    setDraft("");
+    setErrorText(null);
+    setMessages((prev) => [...prev, optimisticUser]);
+    setIsBusy(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          conversationId: activeConvId,
+          message: trimmed,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(errPayload?.error || "Coach request failed");
+      }
+
+      const data = (await res.json()) as {
+        conversationId: string;
+        assistantMessage: SerializedChatMessage;
+        createdSession?: { id: string; url: string } | null;
+        dashboardUpdated: boolean;
+      };
+
+      if (controller.signal.aborted || seq !== requestSeqRef.current) {
+        return;
+      }
+
+      setConversationId(data.conversationId);
+      setMessages((prev) => [...prev, data.assistantMessage]);
+
+      if (
+        data.createdSession &&
+        SAFE_SESSION_LINK_RE.test(data.createdSession.url)
+      ) {
+        setCreatedSessionsByMsg((prev) => ({
+          ...prev,
+          [data.assistantMessage.id]: data.createdSession as {
+            id: string;
+            url: string;
+          },
+        }));
+      }
+
+      if (data.dashboardUpdated) {
+        await onDashboardUpdated();
+      }
+    } catch (err) {
+      if (
+        isAbortError(err) ||
+        controller.signal.aborted ||
+        seq !== requestSeqRef.current
+      ) {
+        return;
+      }
+      setErrorText(
+        err instanceof Error ? err.message : "Could not reach coach."
+      );
+    } finally {
+      if (seq === requestSeqRef.current) {
+        abortControllerRef.current = null;
+        setIsBusy(false);
+      }
+    }
+  }
+
+  async function handleConfirmDecision(
+    messageId: string,
+    decision: "confirm" | "reject"
+  ) {
+    if (confirmingId) return;
+    setConfirmingId(messageId);
+    setErrorText(null);
+
+    try {
+      const res = await fetch("/api/chat/confirm", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ messageId, decision }),
+      });
+
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(errPayload?.error || "Could not update proposal");
+      }
+
+      const data = (await res.json()) as {
+        message: SerializedChatMessage;
+        dashboardUpdated: boolean;
+      };
+
+      setMessages((prev) =>
+        prev.map((m) => (m.id === data.message.id ? data.message : m))
+      );
+
+      if (data.dashboardUpdated) {
+        await onDashboardUpdated();
+      }
+    } catch (err) {
+      setErrorText(
+        err instanceof Error ? err.message : "Could not apply decision."
+      );
+    } finally {
+      setConfirmingId(null);
+    }
+  }
+
+  async function handleNewConversation() {
+    const previousId = conversationId;
+    abortActiveRequest();
+    hasLoadedHistoryRef.current = true;
+    setIsBusy(false);
+    setIsLoadingHistory(false);
+    setErrorText(null);
+    setMessages([]);
+    setCreatedSessionsByMsg({});
+    setConversationId(createLocalConversationId());
+
+    if (previousId) {
+      try {
+        await fetch(
+          `/api/chat?conversationId=${encodeURIComponent(previousId)}`,
+          { method: "DELETE" }
+        );
+      } catch {
+        // Non-fatal: local state is already reset to a fresh conversation ID.
+      }
+    }
+  }
+
+  function handleCancel() {
+    abortActiveRequest();
+    setIsBusy(false);
   }
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -175,7 +538,7 @@ export function CoachChatDrawer({
       >
         <header className="drawer-header">
           <div>
-            <span className="section-eyebrow">PathFit Coach · eve</span>
+            <span className="section-eyebrow">PathFit Coach · Local</span>
             <h2
               id="coach-drawer-title"
               className="display"
@@ -188,7 +551,7 @@ export function CoachChatDrawer({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => agent.newSession()}
+              onClick={() => void handleNewConversation()}
               title="Start new conversation"
               aria-label="Start new conversation"
             >
@@ -207,22 +570,46 @@ export function CoachChatDrawer({
 
         <div ref={scrollRef} className="drawer-body">
           {errorText ? (
-            <div className="form-error" role="alert" style={{ display: "flex", gap: 8 }}>
-              <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
-              <div>
-                <strong>Coach service unreachable.</strong>
-                <div style={{ marginTop: 2, opacity: 0.9 }}>
-                  {errorText}. When running locally, start the eve agent service so{" "}
-                  <code>/eve/v1/*</code> is mounted.
-                </div>
-              </div>
+            <div
+              className="form-error"
+              role="alert"
+              style={{ display: "flex", gap: 8 }}
+            >
+              <AlertCircle
+                size={16}
+                style={{ flexShrink: 0, marginTop: 2 }}
+                aria-hidden="true"
+              />
+              <span>{errorText}</span>
             </div>
           ) : null}
 
-          {agent.messages.length === 0 ? (
+          {isLoadingHistory && messages.length === 0 ? (
+            <div
+              className="mono"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                color: "var(--ink-muted)",
+              }}
+            >
+              <Loader2 size={12} className="spin" aria-hidden="true" />
+              <span>Loading conversation…</span>
+            </div>
+          ) : messages.length === 0 ? (
             <div>
-              <p style={{ margin: "0 0 12px", fontSize: 14, color: "var(--ink-secondary)" }}>
-                Ask for a session swap, Garmin readiness check, or 90-day OKR calibration.
+              <p
+                style={{
+                  margin: "0 0 12px",
+                  fontSize: 14,
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                Ask for a session swap, Garmin readiness check, or 90-day OKR
+                calibration. Profile, baseline, OKR, and benchmark changes
+                always ask for your confirmation.
               </p>
               <div className="chat-chips">
                 {QUICK_PROMPTS.map((prompt) => (
@@ -231,7 +618,7 @@ export function CoachChatDrawer({
                     type="button"
                     className="chat-chip"
                     onClick={() => void sendPrompt(prompt)}
-                    disabled={isResuming}
+                    disabled={isBusy || isLoadingHistory}
                   >
                     {prompt}
                   </button>
@@ -239,18 +626,47 @@ export function CoachChatDrawer({
               </div>
             </div>
           ) : (
-            agent.messages.map((message) => (
-              <div
-                key={message.id}
-                className={
-                  message.role === "user"
-                    ? "chat-bubble chat-bubble-user"
-                    : "chat-bubble chat-bubble-assistant"
-                }
-              >
-                {message.parts.map((part, idx) => renderPart(part, idx))}
-              </div>
-            ))
+            messages.map((message) => {
+              const linkedSession = createdSessionsByMsg[message.id];
+              return (
+                <div
+                  key={message.id}
+                  className={
+                    message.role === "user"
+                      ? "chat-bubble chat-bubble-user"
+                      : "chat-bubble chat-bubble-assistant"
+                  }
+                >
+                  <p>{message.content}</p>
+
+                  {linkedSession &&
+                  SAFE_SESSION_LINK_RE.test(linkedSession.url) ? (
+                    <div style={{ marginTop: 8 }}>
+                      <Link
+                        href={linkedSession.url}
+                        className="btn btn-sage btn-sm"
+                        style={{ display: "inline-flex" }}
+                      >
+                        <span>Open Workout Player</span>
+                        <ExternalLink size={12} aria-hidden="true" />
+                      </Link>
+                    </div>
+                  ) : null}
+
+                  {message.role === "assistant" && message.proposedAction ? (
+                    <ProposalCard
+                      messageId={message.id}
+                      action={message.proposedAction}
+                      status={message.actionStatus}
+                      isPendingDecision={confirmingId === message.id}
+                      onDecide={(id, decision) =>
+                        void handleConfirmDecision(id, decision)
+                      }
+                    />
+                  ) : null}
+                </div>
+              );
+            })
           )}
 
           {isBusy ? (
@@ -283,7 +699,7 @@ export function CoachChatDrawer({
               rows={1}
               placeholder="Ask your coach anything…"
               value={draft}
-              disabled={isResuming}
+              disabled={isLoadingHistory}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -297,7 +713,7 @@ export function CoachChatDrawer({
                 type="button"
                 className="btn btn-secondary"
                 style={{ height: 44, padding: "0 14px" }}
-                onClick={() => void agent.cancel()}
+                onClick={handleCancel}
                 aria-label="Cancel response"
               >
                 <Square size={14} aria-hidden="true" />
@@ -307,7 +723,7 @@ export function CoachChatDrawer({
                 type="submit"
                 className="btn btn-primary"
                 style={{ height: 44, padding: "0 16px" }}
-                disabled={isResuming || draft.trim().length === 0}
+                disabled={isLoadingHistory || draft.trim().length === 0}
                 aria-label="Send message"
               >
                 <Send size={14} aria-hidden="true" />

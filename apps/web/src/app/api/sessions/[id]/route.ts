@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "../../../../../../../db";
 import { workoutSessions } from "../../../../../../../db/schema";
@@ -6,14 +6,13 @@ import {
   isValidSessionId,
   readJsonBodyWithLimit,
 } from "../../../../../../../lib/security";
+import { completeSessionWithDebrief } from "../../../../../../../lib/session-service";
 import { loadSerializedSession } from "@/lib/dashboard-loader";
-import { updateDemoSessionStatus } from "@/lib/demo-store";
 import {
-  isDemoFallbackAllowed,
   logServerError,
   noStoreJson,
+  requireOwnerAuthResult,
   requireOwnerMutation,
-  requireOwnerSession,
 } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
@@ -28,9 +27,9 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const owner = await requireOwnerSession(request.headers);
-  if (!owner) {
-    return noStoreJson({ error: "Unauthorized" }, { status: 401 });
+  const auth = requireOwnerAuthResult(request.headers);
+  if (!auth.ok) {
+    return noStoreJson({ error: auth.error }, { status: auth.status });
   }
 
   const { id } = await context.params;
@@ -54,8 +53,8 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireOwnerMutation(request);
-  if (!auth.authorized) {
+  const auth = requireOwnerMutation(request);
+  if ("response" in auth) {
     return auth.response;
   }
 
@@ -79,33 +78,62 @@ export async function PATCH(
 
   const { status } = parsed.data;
 
-  if (isDemoFallbackAllowed()) {
-    const updated = updateDemoSessionStatus(id, status);
-    if (!updated) {
-      return noStoreJson({ error: "Session not found" }, { status: 404 });
-    }
-    return noStoreJson({ session: updated });
-  }
-
   try {
     const db = getDb();
-    const [existing] = await db
-      .select({ id: workoutSessions.id })
+    const existing = db
+      .select({ id: workoutSessions.id, status: workoutSessions.status })
       .from(workoutSessions)
       .where(eq(workoutSessions.id, id))
-      .limit(1);
+      .get();
 
     if (!existing) {
       return noStoreJson({ error: "Session not found" }, { status: 404 });
     }
 
-    await db
+    // NEW-3 fix: route completion through completeSessionWithDebrief (idempotent,
+    // preserves completedAt, updates streak/activity_logs/ramp/weeklyStrengthCount).
+    if (status === "completed") {
+      await completeSessionWithDebrief(db, id, {});
+      const updated = await loadSerializedSession(id);
+      return noStoreJson({ session: updated });
+    }
+
+    // NEW-3 fix: forbid invalid completed -> skipped | deferred_evening downgrade.
+    if (existing.status === "completed") {
+      return noStoreJson(
+        { error: "Cannot change status of a completed session" },
+        { status: 409 }
+      );
+    }
+
+    const updateResult = db
       .update(workoutSessions)
       .set({
         status,
-        ...(status === "completed" ? { completedAt: new Date() } : {}),
+        completedAt: null,
       })
-      .where(eq(workoutSessions.id, id));
+      .where(
+        and(
+          eq(workoutSessions.id, id),
+          ne(workoutSessions.status, "completed")
+        )
+      )
+      .run();
+
+    if (updateResult.changes === 0) {
+      const current = db
+        .select({ status: workoutSessions.status })
+        .from(workoutSessions)
+        .where(eq(workoutSessions.id, id))
+        .get();
+      if (!current) {
+        return noStoreJson({ error: "Session not found" }, { status: 404 });
+      }
+      return noStoreJson(
+        { error: "Cannot change status of a completed session" },
+        { status: 409 }
+      );
+    }
 
     const updated = await loadSerializedSession(id);
     return noStoreJson({ session: updated });

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.pathfit.litestream</string>
+
+  <!--
+    Optional template: keep Disabled=true until your Litestream config and
+    client-side age-encrypted backup policy are verified.
+    Note: raw Litestream R2 replication uses provider-managed encryption at rest,
+    not zero-knowledge encryption. Prefer ops/backup.sh.template (sqlite3 .backup
+    + age -r) for zero-knowledge offsite archives to Cloudflare R2.
+  -->
+  <key>Disabled</key>
+  <true/>
+
+  <key>WorkingDirectory</key>
+  <string>__HOME__/Library/Application Support/PathFit</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/litestream</string>
+    <string>replicate</string>
+    <string>-config</string>
+    <string>__HOME__/Library/Application Support/PathFit/litestream.yml</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>LITESTREAM_CONFIG_NOTE</key>
+    <string>Store R2 credentials and age keys outside this plist (Keychain/0600 file).</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/PathFit/litestream.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/PathFit/litestream.err.log</string>
+</dict>
+</plist>

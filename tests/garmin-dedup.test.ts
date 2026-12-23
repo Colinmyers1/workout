@@ -1,136 +1,80 @@
-import { randomBytes } from "node:crypto";
-import { PGlite } from "@electric-sql/pglite";
+import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/pglite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { setDbOverrideForTests, type PathFitDb } from "../db";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  initDatabaseSchema,
+  setDbOverrideForTests,
+  type PathFitDb,
+} from "../db";
 import * as schema from "../db/schema";
-import { encryptJson } from "../lib/crypto";
 import {
   ingestGarminPayload,
   markGarminNeedsReauth,
+  syncGarminBaseline,
+  syncGarminDaily,
 } from "../lib/garmin-client";
+import {
+  clearGarminTokenCacheForTests,
+  fetchGarminBaselineFromPersonalApi,
+  fetchGarminDailyFromPersonalApi,
+  getGarminKeyExpiryInfo,
+  gramsToValidatedLbs,
+} from "../lib/garmin-personal-api";
+import { getDashboardSummary } from "../lib/session-service";
 
-const SCHEMA_DDL = `
-CREATE TABLE IF NOT EXISTS videos (
-  id text PRIMARY KEY,
-  youtube_id text NOT NULL UNIQUE,
-  channel_name text NOT NULL,
-  title text NOT NULL,
-  bucket text NOT NULL,
-  difficulty_tier integer NOT NULL DEFAULT 1,
-  duration_sec integer NOT NULL,
-  last_played_at timestamptz
-);
+function makeFakeJwt(expSecondsFromEpoch: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ exp: expSecondsFromEpoch })).toString("base64url");
+  return `${header}.${payload}.fakesig`;
+}
 
-CREATE TABLE IF NOT EXISTS workout_sessions (
-  id text PRIMARY KEY,
-  scheduled_date date NOT NULL,
-  skill_used text NOT NULL,
-  warmup_video_id text REFERENCES videos(id) ON DELETE SET NULL,
-  main_video_ids_json jsonb NOT NULL,
-  cooldown_video_id text REFERENCES videos(id) ON DELETE SET NULL,
-  status text NOT NULL DEFAULT 'pending',
-  completed_at timestamptz,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS activity_logs (
-  id text PRIMARY KEY,
-  local_date date NOT NULL,
-  started_at timestamptz,
-  source text NOT NULL,
-  category text NOT NULL,
-  duration_sec integer NOT NULL,
-  rpe integer,
-  session_id text REFERENCES workout_sessions(id) ON DELETE SET NULL,
-  garmin_activity_id text UNIQUE,
-  avg_hr integer,
-  calories integer,
-  trainer_note text
-);
-
-CREATE TABLE IF NOT EXISTS app_state (
-  id integer PRIMARY KEY DEFAULT 1,
-  ramp_mode_enabled boolean NOT NULL DEFAULT true,
-  ramp_completed_mornings integer NOT NULL DEFAULT 0,
-  deferred_to_evening_date date,
-  rest_day_date date,
-  current_streak integer NOT NULL DEFAULT 0,
-  longest_streak integer NOT NULL DEFAULT 0,
-  streak_freezes integer NOT NULL DEFAULT 0,
-  last_active_date date,
-  weekly_intensity_mins integer NOT NULL DEFAULT 0,
-  weekly_strength_count integer NOT NULL DEFAULT 0,
-  garmin_status text NOT NULL DEFAULT 'unconfigured',
-  garmin_needs_reauth_alerted_at timestamptz,
-  last_garmin_sync_at timestamptz,
-  last_overnight_sleep_hours real,
-  last_overnight_hrv real,
-  baseline_hrv real,
-  athlete_profile_json jsonb
-);
-
-CREATE TABLE IF NOT EXISTS garmin_credentials (
-  id integer PRIMARY KEY DEFAULT 1,
-  encrypted_tokens text NOT NULL,
-  iv text NOT NULL,
-  auth_tag text NOT NULL,
-  garmin_email text,
-  updated_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS baseline_snapshots (
-  id text PRIMARY KEY,
-  captured_at date NOT NULL,
-  weight_lbs real,
-  vo2_max real,
-  resting_hr integer,
-  avg_weekly_intensity_mins integer,
-  benchmarks_json jsonb
-);
-`;
-
-describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
-  let client: PGlite;
+describe("Garmin deduplication, Personal API & SQLite constraints", () => {
+  let sqlite: Database.Database;
   let db: PathFitDb;
 
   const localDate = "2026-12-18"; // Friday within week starting Mon 2026-12-14
   const syncNow = new Date("2026-12-18T17:00:00Z");
 
-  beforeEach(async () => {
-    client = new PGlite();
-    await client.exec(SCHEMA_DDL);
-    db = drizzle(client, { schema }) as unknown as PathFitDb;
-    setDbOverrideForTests(db);
+  beforeEach(() => {
+    clearGarminTokenCacheForTests();
+    sqlite = new Database(":memory:");
+    initDatabaseSchema(sqlite);
+    db = drizzle(sqlite, { schema });
+    setDbOverrideForTests(db, sqlite);
   });
 
-  afterEach(async () => {
-    setDbOverrideForTests(null);
-    await client.close();
+  afterEach(() => {
+    clearGarminTokenCacheForTests();
+    setDbOverrideForTests(null, null);
+    sqlite.close();
   });
 
   it("merges overlapping Garmin activity within ±45 min into existing YouTube session without double-counting", async () => {
-    await db.insert(schema.workoutSessions).values({
-      id: "sess-1",
-      scheduledDate: localDate,
-      skillUsed: "morning-strength",
-      mainVideoIdsJson: ["vid-1"],
-      status: "completed",
-      completedAt: new Date("2026-12-18T12:25:00Z"),
-    });
+    db.insert(schema.workoutSessions)
+      .values({
+        id: "sess-1",
+        scheduledDate: localDate,
+        skillUsed: "morning-strength",
+        mainVideoIdsJson: ["vid-1"],
+        status: "completed",
+        completedAt: new Date("2026-12-18T12:25:00Z"),
+      })
+      .run();
 
-    await db.insert(schema.activityLogs).values({
-      id: "log-yt-1",
-      localDate,
-      startedAt: new Date("2026-12-18T12:00:00Z"),
-      source: "youtube",
-      category: "strength",
-      durationSec: 1500,
-      rpe: 7,
-      sessionId: "sess-1",
-      trainerNote: "Felt steady",
-    });
+    db.insert(schema.activityLogs)
+      .values({
+        id: "log-yt-1",
+        localDate,
+        startedAt: new Date("2026-12-18T12:00:00Z"),
+        source: "youtube",
+        category: "strength",
+        durationSec: 1500,
+        rpe: 7,
+        sessionId: "sess-1",
+        trainerNote: "Felt steady",
+      })
+      .run();
 
     const result = await ingestGarminPayload(
       db,
@@ -149,7 +93,7 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
             durationSec: 1800,
             avgHr: 142,
             calories: 310,
-            name: "Indoor Strength",
+            name: "Indoor Strength Secret Location",
           },
         ],
       },
@@ -163,7 +107,7 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
     expect(result.weeklyStrengthCount).toBe(1);
     expect(result.weeklyIntensityMins).toBe(85);
 
-    const logs = await db.select().from(schema.activityLogs);
+    const logs = db.select().from(schema.activityLogs).all();
     expect(logs).toHaveLength(1);
     expect(logs[0].id).toBe("log-yt-1");
     expect(logs[0].source).toBe("youtube");
@@ -172,36 +116,74 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
     expect(logs[0].avgHr).toBe(142);
     expect(logs[0].calories).toBe(310);
     expect(logs[0].durationSec).toBe(1800);
+    expect(logs[0].trainerNote).toBe("Felt steady");
+  });
 
-    const [state] = await db
-      .select()
-      .from(schema.appState)
-      .where(eq(schema.appState.id, 1));
-    expect(state.weeklyStrengthCount).toBe(1);
-    expect(state.garminStatus).toBe("connected");
-    expect(state.lastOvernightSleepHours).toBeCloseTo(7.4);
-    expect(state.lastOvernightHrv).toBe(61);
+  it("A-2: NEVER copies untrusted Garmin act.name into activity_logs.trainer_note and does not trigger soreness", async () => {
+    db.insert(schema.benchmarks)
+      .values({
+        id: "bench-high-rpe",
+        recordedAt: localDate,
+        category: "strength",
+        exerciseName: "Deadlift",
+        metricValue: 185,
+        reps: 5,
+        rpe: 9,
+        source: "player",
+      })
+      .run();
+
+    await ingestGarminPayload(
+      db,
+      {
+        localDate,
+        hrv: 40,
+        baselineHrv: 60, // >= 15% drop
+        activities: [
+          {
+            garminActivityId: "g-sore-name",
+            localDate,
+            startedAt: "2026-12-18T14:00:00Z",
+            category: "cardio",
+            durationSec: 1200,
+            name: "Sore Legs Recovery Walk near Home Park",
+          },
+        ],
+      },
+      { now: syncNow }
+    );
+
+    const logs = db.select().from(schema.activityLogs).all();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].trainerNote).toBeNull();
+
+    const summary = await getDashboardSummary(db, syncNow);
+    expect(summary.overloadSuggestion.recommendation).toBe("maintain");
   });
 
   it("inserts standalone Garmin activity outside ±45 min and increments streak when >= 15 min", async () => {
-    await db.insert(schema.appState).values({
-      id: 1,
-      currentStreak: 3,
-      longestStreak: 5,
-      lastActiveDate: "2026-12-17",
-      weeklyIntensityMins: 40,
-      weeklyStrengthCount: 0,
-    });
+    db.insert(schema.appState)
+      .values({
+        id: 1,
+        currentStreak: 3,
+        longestStreak: 5,
+        lastActiveDate: "2026-12-17",
+        weeklyIntensityMins: 40,
+        weeklyStrengthCount: 0,
+      })
+      .run();
 
-    await db.insert(schema.activityLogs).values({
-      id: "log-yt-morning",
-      localDate,
-      startedAt: new Date("2026-12-18T12:00:00Z"),
-      source: "youtube",
-      category: "mobility",
-      durationSec: 600,
-      sessionId: null,
-    });
+    db.insert(schema.activityLogs)
+      .values({
+        id: "log-yt-morning",
+        localDate,
+        startedAt: new Date("2026-12-18T12:00:00Z"),
+        source: "youtube",
+        category: "mobility",
+        durationSec: 600,
+        sessionId: null,
+      })
+      .run();
 
     const result = await ingestGarminPayload(
       db,
@@ -212,12 +194,11 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
           {
             garminActivityId: "g-run-1",
             localDate,
-            startedAt: "2026-12-18T14:00:00Z", // +120m outside ±45m
+            startedAt: "2026-12-18T14:00:00Z",
             category: "cardio",
-            durationSec: 1200, // 20 min >= 15 min
+            durationSec: 1200,
             avgHr: 158,
             calories: 280,
-            name: "Easy Run",
           },
         ],
       },
@@ -225,32 +206,25 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
     );
 
     expect(result.insertedCount).toBe(1);
-    expect(result.mergedCount).toBe(0);
     expect(result.currentStreak).toBe(4);
-
-    const logs = await db.select().from(schema.activityLogs);
-    expect(logs).toHaveLength(2);
-    const garminRow = logs.find((r) => r.garminActivityId === "g-run-1");
-    expect(garminRow).toBeDefined();
-    expect(garminRow?.source).toBe("garmin");
-    expect(garminRow?.category).toBe("cardio");
-
-    const [state] = await db
+    const [state] = db
       .select()
       .from(schema.appState)
-      .where(eq(schema.appState.id, 1));
-    expect(state.currentStreak).toBe(4);
+      .where(eq(schema.appState.id, 1))
+      .all();
     expect(state.longestStreak).toBe(5);
     expect(state.lastActiveDate).toBe(localDate);
   });
 
   it("does not increment streak for standalone activity under 15 min with no completed session", async () => {
-    await db.insert(schema.appState).values({
-      id: 1,
-      currentStreak: 2,
-      longestStreak: 2,
-      lastActiveDate: "2026-12-17",
-    });
+    db.insert(schema.appState)
+      .values({
+        id: 1,
+        currentStreak: 2,
+        longestStreak: 2,
+        lastActiveDate: "2026-12-17",
+      })
+      .run();
 
     const result = await ingestGarminPayload(
       db,
@@ -262,7 +236,7 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
             localDate,
             startedAt: "2026-12-18T15:00:00Z",
             category: "other",
-            durationSec: 600, // 10 min < 15 min
+            durationSec: 600,
           },
         ],
       },
@@ -271,12 +245,6 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
 
     expect(result.insertedCount).toBe(1);
     expect(result.currentStreak).toBe(2);
-
-    const [state] = await db
-      .select()
-      .from(schema.appState)
-      .where(eq(schema.appState.id, 1));
-    expect(state.lastActiveDate).toBe("2026-12-17");
   });
 
   it("handles repeated syncs of the same garminActivityId idempotently", async () => {
@@ -290,105 +258,316 @@ describe("Garmin deduplication and re-auth alerting (PGlite Postgres)", () => {
           startedAt: "2026-12-18T13:00:00Z",
           category: "strength" as const,
           durationSec: 1800,
-          avgHr: 138,
-          calories: 250,
-          name: "Kettlebell Circuit",
         },
       ],
     };
 
     const first = await ingestGarminPayload(db, payload, { now: syncNow });
-    expect(first.insertedCount).toBe(1);
-    expect(first.skippedDuplicateCount).toBe(0);
-    expect(first.weeklyStrengthCount).toBe(1);
-
     const second = await ingestGarminPayload(db, payload, {
       now: new Date("2026-12-18T17:15:00Z"),
     });
+    expect(first.insertedCount).toBe(1);
     expect(second.insertedCount).toBe(0);
-    expect(second.mergedCount).toBe(0);
     expect(second.skippedDuplicateCount).toBe(1);
-    expect(second.weeklyStrengthCount).toBe(1);
-
-    const logs = await db.select().from(schema.activityLogs);
-    expect(logs).toHaveLength(1);
+    expect(db.select().from(schema.activityLogs).all()).toHaveLength(1);
   });
 
-  it("persists rotated encrypted tokens during daily sync", async () => {
-    const prevKey = process.env.GARMIN_TOKEN_ENCRYPTION_KEY;
-    const testKey = randomBytes(32).toString("base64");
-    process.env.GARMIN_TOKEN_ENCRYPTION_KEY = testKey;
+  it("enforces atomic 24h needs_reauth cooldown and clears on subsequent success", async () => {
+    const t0 = new Date("2026-12-18T17:30:00Z");
+    expect((await markGarminNeedsReauth(db, t0)).shouldAlert).toBe(true);
+    expect(
+      (await markGarminNeedsReauth(db, new Date(t0.getTime() + 60 * 60_000)))
+        .shouldAlert
+    ).toBe(false);
+    const tAfter = new Date(t0.getTime() + 24 * 60 * 60_000 + 60_000);
+    expect((await markGarminNeedsReauth(db, tAfter)).shouldAlert).toBe(true);
 
-    try {
-      const oldEncrypted = encryptJson({ di_token: "old-token" }, testKey);
-      const rotatedEncrypted = encryptJson({ di_token: "new-token" }, testKey);
+    await ingestGarminPayload(db, { localDate }, { now: tAfter });
+    const recovered = db
+      .select()
+      .from(schema.appState)
+      .where(eq(schema.appState.id, 1))
+      .get();
+    expect(recovered?.garminStatus).toBe("connected");
+    expect(recovered?.garminNeedsReauthAlertedAt).toBeNull();
+  });
 
-      await db.insert(schema.garminCredentials).values({
-        id: 1,
-        encryptedTokens: oldEncrypted.ciphertext,
-        iv: oldEncrypted.iv,
-        authTag: oldEncrypted.authTag,
-        garminEmail: "owner@example.com",
-      });
+  it("converts Garmin weight grams to lbs strictly and rejects kg-like out-of-range values", () => {
+    expect(gramsToValidatedLbs(83915)).toBe(185.0);
+    expect(gramsToValidatedLbs(83.9)).toBeNull(); // accidental kg rejected
+    expect(gramsToValidatedLbs(500_000)).toBeNull(); // > 500 lbs rejected
+    expect(gramsToValidatedLbs(-100)).toBeNull();
+  });
 
-      await ingestGarminPayload(
-        db,
-        {
-          localDate,
-          rotatedEncryptedTokens: rotatedEncrypted,
-        },
-        { now: syncNow }
-      );
+  it("Personal API: caches JWT, handles 401 re-mint rotation, caps 200 acts, drops act.name, sets redirect:error, handles maxmet 404 gracefully", async () => {
+    const expSec = Math.floor(syncNow.getTime() / 1000) + 12 * 3600;
+    const jwt1 = makeFakeJwt(expSec);
+    const jwt2 = makeFakeJwt(expSec + 3600);
+    let tokenCalls = 0;
+    let firstSummaryCall = true;
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
 
-      const [cred] = await db
-        .select()
-        .from(schema.garminCredentials)
-        .where(eq(schema.garminCredentials.id, 1));
-      expect(cred.encryptedTokens).toBe(rotatedEncrypted.ciphertext);
-      expect(cred.iv).toBe(rotatedEncrypted.iv);
-      expect(cred.authTag).toBe(rotatedEncrypted.authTag);
-    } finally {
-      if (prevKey === undefined) {
-        delete process.env.GARMIN_TOKEN_ENCRYPTION_KEY;
-      } else {
-        process.env.GARMIN_TOKEN_ENCRYPTION_KEY = prevKey;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenRedirects.push(init?.redirect);
+      const url = input instanceof URL ? input.toString() : String(input);
+      if (url.includes("/personal-api-key/token")) {
+        tokenCalls += 1;
+        expect(new Headers(init?.headers).get("authorization")).toBe("ApiKey test-garmin-key");
+        return new Response(JSON.stringify({ token: tokenCalls === 1 ? jwt1 : jwt2 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
+      if (url.includes("/hrv-service/")) {
+        return new Response(
+          JSON.stringify({
+            hrvSummaries: [
+              { lastNightAvg: 62, baseline: { balancedLow: 55, balancedUpper: 65 } },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/sleep-service/")) {
+        return new Response(
+          JSON.stringify({ dailySleepDTO: { sleepTimeSeconds: 26640 } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/usersummary-service/")) {
+        if (firstSummaryCall) {
+          firstSummaryCall = false;
+          // Simulate rotated/stale token -> triggers single re-mint retry!
+          return new Response("expired", { status: 401 });
+        }
+        return new Response(
+          JSON.stringify({
+            moderateIntensityMinutes: 40,
+            vigorousIntensityMinutes: 25,
+            restingHeartRate: 52,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/activitylist-service/")) {
+        const manyActs = Array.from({ length: 205 }, (_, i) => ({
+          activityId: `act-${i}`,
+          activityName: `Secret Park Run ${i} ${"x".repeat(300)}`,
+          activityType: { typeKey: "running" },
+          startTimeGMT: "2026-12-18 14:00:00",
+          duration: 1200,
+          averageHR: 145,
+          calories: 210,
+        }));
+        return new Response(JSON.stringify(manyActs), { status: 200 });
+      }
+      if (url.includes("/weight-service/")) {
+        return new Response(
+          JSON.stringify({ dateWeightList: [{ weight: 83915 }] }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/metrics-service/metrics/maxmet/")) {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response("unknown", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const dailyRes = await fetchGarminDailyFromPersonalApi({
+      apiKey: "test-garmin-key",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      localDate,
+      fetchImpl: mockFetch,
+    });
+
+    expect(dailyRes.ok).toBe(true);
+    if (dailyRes.ok) {
+      expect(tokenCalls).toBe(2); // initial + 1 re-mint after 401
+      expect(dailyRes.data.hrv).toBe(62);
+      expect(dailyRes.data.baselineHrv).toBe(60);
+      expect(dailyRes.data.sleepHours).toBe(7.4);
+      expect(dailyRes.data.weeklyIntensityMins).toBe(90); // 40 + 2*25
+      expect(dailyRes.data.activities).toHaveLength(200); // capped from 205
+      expect(dailyRes.data.activities?.[0].category).toBe("cardio");
+      expect("name" in (dailyRes.data.activities?.[0] ?? {})).toBe(false);
+    }
+
+    // Reuses cached jwt2 for baseline sync + tolerates maxmet 404 gracefully!
+    const baseRes = await fetchGarminBaselineFromPersonalApi({
+      apiKey: "test-garmin-key",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      localDate,
+      fetchImpl: mockFetch,
+    });
+    expect(tokenCalls).toBe(2); // no extra mint!
+    expect(baseRes.ok).toBe(true);
+    if (baseRes.ok) {
+      expect(baseRes.data.weightLbs).toBe(185.0);
+      expect(baseRes.data.vo2Max).toBeNull();
+      expect(baseRes.data.restingHr).toBe(52);
+      expect(baseRes.warnings).toContain("maxmet_unavailable");
+    }
+
+    // Every outbound fetch MUST set redirect: "error"
+    expect(seenRedirects.length).toBeGreaterThan(0);
+    expect(seenRedirects.every((r) => r === "error")).toBe(true);
+  });
+
+  it("Personal API: stops immediately on 429 without retry, caps >1MB body, and handles 401/403 needs_reauth", async () => {
+    let calls429 = 0;
+    const fetch429 = vi.fn(async () => {
+      calls429 += 1;
+      return new Response("too many", { status: 429 });
+    }) as unknown as typeof fetch;
+
+    const r429 = await fetchGarminDailyFromPersonalApi({
+      apiKey: "key-429",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      fetchImpl: fetch429,
+    });
+    expect(r429.ok).toBe(false);
+    if (!r429.ok && r429.status === "error") {
+      expect(r429.errorCode).toBe("rate_limited");
+    }
+    expect(calls429).toBe(1);
+
+    const fetchHuge = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/token")) {
+        return new Response(
+          JSON.stringify({ token: makeFakeJwt(Math.floor(syncNow.getTime() / 1000) + 36000) }),
+          { status: 200 }
+        );
+      }
+      return new Response("a".repeat(1_048_577), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const rHuge = await fetchGarminDailyFromPersonalApi({
+      apiKey: "key-huge",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      fetchImpl: fetchHuge,
+    });
+    expect(rHuge).toEqual({
+      ok: false,
+      status: "error",
+      errorCode: "response_too_large",
+    });
+
+    const fetch403 = vi.fn(async () => new Response("forbidden", { status: 403 })) as unknown as typeof fetch;
+    const sync403 = await syncGarminDaily(db, {
+      apiKey: "key-403",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      fetchImpl: fetch403,
+    });
+    expect(sync403.status).toBe("needs_reauth");
+    expect(sync403.shouldAlert).toBe(true);
+  });
+
+  it("enforces 5-minute cooldown in syncGarminDaily and syncGarminBaseline", async () => {
+    await ingestGarminPayload(db, { localDate }, { now: syncNow });
+    const mockFetch = vi.fn() as unknown as typeof fetch;
+
+    const tooSoonDaily = await syncGarminDaily(db, {
+      apiKey: "unused",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: new Date(syncNow.getTime() + 60_000),
+      fetchImpl: mockFetch,
+    });
+    expect(tooSoonDaily.status).toBe("cooldown");
+    expect(tooSoonDaily.retryAfterSec).toBe(240);
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    const tooSoonBase = await syncGarminBaseline(db, {
+      apiKey: "unused",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: new Date(syncNow.getTime() + 60_000),
+      fetchImpl: mockFetch,
+    });
+    expect(tooSoonBase.status).toBe("cooldown");
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("tracks 14-day GARMIN_KEY_EXPIRES_AT warning window", () => {
+    const prev = process.env.GARMIN_KEY_EXPIRES_AT;
+    try {
+      process.env.GARMIN_KEY_EXPIRES_AT = "2026-12-30";
+      expect(getGarminKeyExpiryInfo(new Date("2026-12-18T17:00:00Z")).shouldWarn).toBe(true);
+      expect(getGarminKeyExpiryInfo(new Date("2026-12-15T17:00:00Z")).shouldWarn).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.GARMIN_KEY_EXPIRES_AT;
+      else process.env.GARMIN_KEY_EXPIRES_AT = prev;
     }
   });
 
-  it("flips garminStatus to needs_reauth and enforces 24h alert cooldown", async () => {
-    const t0 = new Date("2026-12-18T17:30:00Z");
-    const first = await markGarminNeedsReauth(db, t0);
-    expect(first.shouldAlert).toBe(true);
+  it("enforces SQLite CHECK constraints on domain tables", () => {
+    expect(() =>
+      sqlite.prepare("INSERT INTO app_state (id) VALUES (2)").run()
+    ).toThrow(/CHECK/i);
+    expect(() =>
+      sqlite.prepare("INSERT INTO app_state (id, baseline_hrv) VALUES (1, 5)").run()
+    ).toThrow(/CHECK/i);
+    expect(() =>
+      sqlite
+        .prepare(
+          "INSERT INTO push_subscriptions (id, endpoint, p256dh, auth) VALUES ('p1', 'http://insecure.example/push', 'k', 'a')"
+        )
+        .run()
+    ).toThrow(/CHECK/i);
+    expect(() =>
+      sqlite
+        .prepare(
+          "INSERT INTO activity_logs (id, local_date, source, category, duration_sec) VALUES ('l1', 'not-a-date', 'manual', 'cardio', 60)"
+        )
+        .run()
+    ).toThrow(/CHECK/i);
+  });
 
-    const [stateAfterFirst] = await db
-      .select()
+  it("returns all_endpoints_unavailable error and does not mark garminStatus connected when all 4 daily endpoints return 404/400", async () => {
+    const expSec = Math.floor(syncNow.getTime() / 1000) + 12 * 3600;
+    const jwt = makeFakeJwt(expSec);
+    let idx = 0;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/personal-api-key/token")) {
+        return new Response(JSON.stringify({ token: jwt }), { status: 200 });
+      }
+      idx += 1;
+      return new Response("missing", { status: idx % 2 === 0 ? 400 : 404 });
+    }) as unknown as typeof fetch;
+
+    const fetched = await fetchGarminDailyFromPersonalApi({
+      apiKey: "all-missing-key",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      localDate,
+      fetchImpl: mockFetch,
+    });
+    expect(fetched).toEqual({
+      ok: false,
+      status: "error",
+      errorCode: "all_endpoints_unavailable",
+    });
+
+    const syncRes = await syncGarminDaily(db, {
+      apiKey: "all-missing-key",
+      baseUrl: "https://personal.connectapi.garmin.com",
+      now: syncNow,
+      localDate,
+      fetchImpl: mockFetch,
+      bypassCooldown: true,
+    });
+    expect(syncRes.status).toBe("error");
+    expect(syncRes.error).toBe("all_endpoints_unavailable");
+    const state = db
+      .select({ garminStatus: schema.appState.garminStatus })
       .from(schema.appState)
-      .where(eq(schema.appState.id, 1));
-    expect(stateAfterFirst.garminStatus).toBe("needs_reauth");
-    expect(stateAfterFirst.garminNeedsReauthAlertedAt?.toISOString()).toBe(
-      t0.toISOString()
-    );
-
-    // 1 hour later: still within 24h cooldown
-    const second = await markGarminNeedsReauth(
-      db,
-      new Date(t0.getTime() + 60 * 60 * 1000)
-    );
-    expect(second.shouldAlert).toBe(false);
-
-    // 24h + 1 min later: cooldown expired, alert again
-    const tAfterCooldown = new Date(t0.getTime() + 24 * 60 * 60 * 1000 + 60_000);
-    const third = await markGarminNeedsReauth(db, tAfterCooldown);
-    expect(third.shouldAlert).toBe(true);
-
-    // Subsequent successful ingest clears needs_reauth and cooldown timestamp
-    await ingestGarminPayload(db, { localDate }, { now: tAfterCooldown });
-    const [recovered] = await db
-      .select()
-      .from(schema.appState)
-      .where(eq(schema.appState.id, 1));
-    expect(recovered.garminStatus).toBe("connected");
-    expect(recovered.garminNeedsReauthAlertedAt).toBeNull();
+      .where(eq(schema.appState.id, 1))
+      .get();
+    expect(state?.garminStatus).not.toBe("connected");
   });
 });

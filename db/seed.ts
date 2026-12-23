@@ -108,7 +108,7 @@ export const SEED_VIDEOS: SeedVideo[] = [
     durationSec: 660,
   },
 
-  // Strength tiers 1-3 (5)
+  // Strength tiers 1-3 (6)
   {
     id: "vid-str-jt-t1",
     youtubeId: "9gxDrl1tCpI",

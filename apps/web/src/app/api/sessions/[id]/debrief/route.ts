@@ -5,10 +5,8 @@ import {
   readJsonBodyWithLimit,
 } from "../../../../../../../../lib/security";
 import { completeSessionWithDebrief } from "../../../../../../../../lib/session-service";
-import { serializeSession } from "@/lib/dashboard-loader";
-import { completeDemoSessionWithDebrief } from "@/lib/demo-store";
+import { serializeAppState, serializeSession } from "@/lib/dashboard-loader";
 import {
-  isDemoFallbackAllowed,
   logServerError,
   noStoreJson,
   requireOwnerMutation,
@@ -41,8 +39,8 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireOwnerMutation(request);
-  if (!auth.authorized) {
+  const auth = requireOwnerMutation(request);
+  if ("response" in auth) {
     return auth.response;
   }
 
@@ -79,18 +77,6 @@ export async function POST(
           }
         : null;
 
-  if (isDemoFallbackAllowed()) {
-    const result = completeDemoSessionWithDebrief(id, {
-      rpe: data.rpe ?? null,
-      trainerNote: data.trainerNote?.trim() || null,
-      benchmark,
-    });
-    if (!result) {
-      return noStoreJson({ error: "Session not found" }, { status: 404 });
-    }
-    return noStoreJson(result);
-  }
-
   try {
     const result = await completeSessionWithDebrief(getDb(), id, {
       rpe: data.rpe ?? null,
@@ -98,18 +84,45 @@ export async function POST(
       benchmark,
     });
 
+    const serializedLog = result.activityLog
+      ? {
+          id: result.activityLog.id,
+          localDate: result.activityLog.localDate,
+          startedAt: result.activityLog.startedAt
+            ? result.activityLog.startedAt.toISOString()
+            : null,
+          source: result.activityLog.source,
+          category: result.activityLog.category,
+          durationSec: result.activityLog.durationSec,
+          rpe: result.activityLog.rpe ?? null,
+          sessionId: result.activityLog.sessionId ?? null,
+          garminActivityId: result.activityLog.garminActivityId ?? null,
+          avgHr: result.activityLog.avgHr ?? null,
+          calories: result.activityLog.calories ?? null,
+          trainerNote: result.activityLog.trainerNote ?? null,
+        }
+      : null;
+
+    const serializedBench = result.benchmark
+      ? {
+          id: result.benchmark.id,
+          recordedAt: result.benchmark.recordedAt,
+          category: result.benchmark.category,
+          exerciseName: result.benchmark.exerciseName,
+          metricValue: result.benchmark.metricValue,
+          reps: result.benchmark.reps ?? null,
+          rpe: result.benchmark.rpe ?? null,
+          source: result.benchmark.source,
+        }
+      : null;
+
+    // Explicit allowlist serialization (W-16a — zero object spreads).
     return noStoreJson({
-      ...result,
       session: serializeSession(result.session),
-      appState: {
-        ...result.appState,
-        garminNeedsReauthAlertedAt: result.appState.garminNeedsReauthAlertedAt
-          ? result.appState.garminNeedsReauthAlertedAt.toISOString()
-          : null,
-        lastGarminSyncAt: result.appState.lastGarminSyncAt
-          ? result.appState.lastGarminSyncAt.toISOString()
-          : null,
-      },
+      alreadyCompleted: result.alreadyCompleted,
+      activityLog: serializedLog,
+      benchmark: serializedBench,
+      appState: serializeAppState(result.appState),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "";

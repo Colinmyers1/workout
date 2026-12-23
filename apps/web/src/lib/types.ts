@@ -5,7 +5,12 @@ import type {
   VideoBucket,
 } from "../../../../lib/coaching-rules";
 
-export type { VideoBucket, MorningModalityDecision, OkrPacingResult, ProgressiveOverloadDecision };
+export type {
+  VideoBucket,
+  MorningModalityDecision,
+  OkrPacingResult,
+  ProgressiveOverloadDecision,
+};
 
 export interface SerializedAthleteProfile {
   name?: string;
@@ -31,6 +36,8 @@ export interface SerializedAppState {
   weeklyStrengthCount: number;
   garminStatus: "connected" | "needs_reauth" | "unconfigured";
   garminNeedsReauthAlertedAt: string | null;
+  garminKeyExpiresAt: string | null;
+  garminKeyExpiryAlertedDate: string | null;
   lastGarminSyncAt: string | null;
   lastOvernightSleepHours: number | null;
   lastOvernightHrv: number | null;
@@ -52,6 +59,7 @@ export interface SerializedVideo {
 export interface SerializedSession {
   id: string;
   scheduledDate: string;
+  slot?: "morning" | "evening" | "last_call" | "manual" | "chat" | null;
   skillUsed: string;
   warmupVideoId: string | null;
   mainVideoIdsJson: string[];
@@ -137,7 +145,6 @@ export interface SerializedChannel {
 }
 
 export interface SerializedDashboardSummary {
-  isDemo: boolean;
   todayEt: string;
   appState: SerializedAppState;
   garminSyncStale: boolean;
@@ -155,4 +162,100 @@ export interface SerializedDashboardSummary {
   recentBenchmarks: SerializedBenchmark[];
   channels: SerializedChannel[];
   videoCount: number;
+}
+
+export type ProposedAction =
+  | {
+      type: "update_athlete_profile";
+      summary: string;
+      before: Record<string, unknown> | null;
+      after: Record<string, unknown>;
+      payload: {
+        name?: string;
+        goalsSummary?: string;
+        preferredStartTimeEt?: string;
+        targetWeeklyIntensityMins?: number;
+        targetWeeklyStrengthCount?: number;
+        availableEquipment?: string[];
+        injuriesOrNotes?: string;
+        rampModeEnabled?: boolean;
+        baselineHrv?: number | null;
+      };
+    }
+  | {
+      type: "save_baseline";
+      summary: string;
+      before: Record<string, unknown> | null;
+      after: Record<string, unknown>;
+      payload: {
+        capturedAt: string;
+        weightLbs?: number | null;
+        vo2Max?: number | null;
+        restingHr?: number | null;
+        avgWeeklyIntensityMins?: number | null;
+        baselineHrv?: number | null;
+        benchmarksJson?: Record<string, unknown> | null;
+      };
+    }
+  | {
+      type: "upsert_okr";
+      summary: string;
+      before: Record<string, unknown> | null;
+      after: Record<string, unknown>;
+      payload: {
+        objectiveId?: string;
+        title: string;
+        startDate: string;
+        targetDate: string;
+        status: "active" | "achieved" | "archived";
+        keyResults: Array<{
+          id?: string;
+          metricType:
+            | "weight"
+            | "strength_weight"
+            | "reps"
+            | "pace_sec"
+            | "who_minutes"
+            | "streak_days";
+          label: string;
+          baselineValue: number;
+          currentValue: number;
+          targetValue: number;
+          unit: string;
+          source: "garmin" | "benchmark" | "manual";
+        }>;
+      };
+    }
+  | {
+      type: "log_benchmark";
+      summary: string;
+      before: Record<string, unknown> | null;
+      after: Record<string, unknown>;
+      payload: {
+        recordedAt: string;
+        category: "strength" | "cardio" | "bodyweight";
+        exerciseName: string;
+        metricValue: number;
+        reps?: number | null;
+        rpe?: number | null;
+        source: "garmin" | "chat" | "player";
+        keyResultId?: string;
+      };
+    };
+
+export interface SerializedChatMessage {
+  id: string;
+  conversationId: string;
+  role: "user" | "assistant";
+  content: string;
+  proposedAction: ProposedAction | null;
+  actionStatus: "none" | "pending" | "confirmed" | "rejected";
+  createdAt: string;
+}
+
+export interface PushStatus {
+  enabled: boolean;
+  configured: boolean;
+  publicKey: string | null;
+  subscribedCount: number;
 }

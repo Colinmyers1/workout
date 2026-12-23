@@ -85,10 +85,14 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
     return Promise.resolve(window.YT);
   }
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     window.__pathfitYtCallbacks = window.__pathfitYtCallbacks ?? [];
     window.__pathfitYtCallbacks.push(() => {
-      if (window.YT) resolve(window.YT);
+      if (window.YT) {
+        resolve(window.YT);
+      } else {
+        reject(new Error("YouTube player API unavailable"));
+      }
     });
 
     const existingScript = document.querySelector<HTMLScriptElement>(
@@ -105,6 +109,11 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
       const script = document.createElement("script");
       script.src = "https://www.youtube.com/iframe_api";
       script.async = true;
+      script.onerror = () => {
+        script.remove();
+        window.__pathfitYtCallbacks = [];
+        reject(new Error("Failed to load YouTube player API"));
+      };
       document.head.appendChild(script);
     }
   });
@@ -149,6 +158,7 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
   const [completedKeys, setCompletedKeys] = useState<Set<string>>(() => new Set());
   const [started, setStarted] = useState(false);
   const [playerReady, setPlayerReady] = useState(false);
+  const [playerError, setPlayerError] = useState<string | null>(null);
   const [showDebrief, setShowDebrief] = useState(
     initialSession.status === "completed"
   );
@@ -235,41 +245,65 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
     }
   }, []);
 
-  // Initialize YouTube IFrame Player once when stages exist and not in debrief view
+  // Click-to-load facade: never inject YouTube iframe_api or embed iframe before user plays.
   useEffect(() => {
-    if (showDebrief || stages.length === 0 || !mountRef.current) return;
+    if (!started || showDebrief || stages.length === 0 || !mountRef.current) {
+      return;
+    }
     let cancelled = false;
-    const firstVideoId = stages[activeIndexRef.current]?.video.youtubeId ?? stages[0].video.youtubeId;
-    if (!isSafeYouTubeId(firstVideoId)) return;
+    const initialVideoId =
+      stages[activeIndexRef.current]?.video.youtubeId ?? stages[0].video.youtubeId;
+    if (!isSafeYouTubeId(initialVideoId)) {
+      setPlayerError("Video link is invalid. Open the session controls to skip or finish.");
+      return;
+    }
 
-    void loadYouTubeIframeApi().then((YT) => {
-      if (cancelled || !mountRef.current) return;
-      if (playerRef.current) return;
+    setPlayerError(null);
+    void loadYouTubeIframeApi()
+      .then((YT) => {
+        if (cancelled || !mountRef.current) return;
+        if (playerRef.current) return;
 
-      playerRef.current = new YT.Player(mountRef.current, {
-        host: "https://www.youtube-nocookie.com",
-        videoId: firstVideoId,
-        playerVars: {
-          playsinline: 1,
-          rel: 0,
-          modestbranding: 1,
-        },
-        events: {
-          onReady: () => {
-            if (cancelled) return;
-            setPlayerReady(true);
-            if (startedRef.current) {
-              playerRef.current?.playVideo();
-            }
+        const targetVideoId =
+          stagesRef.current[activeIndexRef.current]?.video.youtubeId ??
+          initialVideoId;
+        if (!isSafeYouTubeId(targetVideoId)) {
+          setPlayerError("Video link is invalid. Skip this stage or complete the session.");
+          return;
+        }
+
+        playerRef.current = new YT.Player(mountRef.current, {
+          host: "https://www.youtube-nocookie.com",
+          videoId: targetVideoId,
+          playerVars: {
+            playsinline: 1,
+            rel: 0,
+            modestbranding: 1,
+            autoplay: 1,
           },
-          onStateChange: (event) => {
-            if (event.data === YT.PlayerState.ENDED) {
-              advanceOrDebrief();
-            }
+          events: {
+            onReady: () => {
+              if (cancelled) return;
+              setPlayerReady(true);
+              if (startedRef.current) {
+                playerRef.current?.playVideo();
+              }
+            },
+            onStateChange: (event) => {
+              if (event.data === YT.PlayerState.ENDED) {
+                advanceOrDebrief();
+              }
+            },
           },
-        },
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPlayerError(
+            "Unable to load the embedded player. Use the external YouTube link or skip this stage."
+          );
+        }
       });
-    });
 
     return () => {
       cancelled = true;
@@ -283,9 +317,10 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
         setPlayerReady(false);
       }
     };
-  }, [showDebrief, stages, advanceOrDebrief]);
+  }, [started, showDebrief, stages, advanceOrDebrief]);
 
   function handleStartGesture() {
+    setPlayerError(null);
     setStarted(true);
     playerRef.current?.playVideo();
     if (wakeStatus === "off") {
@@ -296,10 +331,14 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
   function jumpToStage(targetIndex: number) {
     const target = stages[targetIndex];
     if (!target) return;
+    setPlayerError(null);
     setActiveIndex(targetIndex);
     setStarted(true);
     if (playerRef.current && isSafeYouTubeId(target.video.youtubeId)) {
       playerRef.current.loadVideoById(target.video.youtubeId);
+    }
+    if (wakeStatus === "off") {
+      void requestWakeLock();
     }
   }
 
@@ -445,28 +484,89 @@ export function WorkoutPlayer({ initialSession }: WorkoutPlayerProps) {
         ) : (
           <>
             <div className="video-frame-card">
-              <div className="video-aspect">
-                <div ref={mountRef} className="video-mount" />
-                {!started && activeStage ? (
-                  <div className="video-start-overlay">
-                    <span className="pill" style={{ background: "rgba(246,244,239,0.14)", color: "#F6F4EF", borderColor: "rgba(246,244,239,0.28)" }}>
-                      {activeStage.stageLabel} · {formatDurationClock(activeStage.video.durationSec)}
-                    </span>
-                    <h2 className="video-start-title">{activeStage.video.title}</h2>
-                    <p className="video-start-sub">
-                      {activeStage.video.channelName} · Tap once for iOS audio &amp; Wake Lock
-                    </p>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-lg"
-                      onClick={handleStartGesture}
-                    >
-                      <Play size={17} aria-hidden="true" />
-                      <span>{playerReady ? "Start Session" : "Start (Loading Player)"}</span>
-                    </button>
+              {!started && activeStage ? (
+                <div
+                  className="video-facade"
+                  role="region"
+                  aria-label="Workout video preview"
+                >
+                  <span className="pill pill-cypress">
+                    {activeStage.stageLabel} ·{" "}
+                    {formatDurationClock(activeStage.video.durationSec)}
+                  </span>
+                  <h2 className="video-facade-title">
+                    {activeStage.video.title}
+                  </h2>
+                  <p className="video-facade-sub">
+                    {activeStage.video.channelName} ·{" "}
+                    {formatDurationClock(activeStage.video.durationSec)}
+                  </p>
+                  <div className="video-facade-actions">
+                    {isSafeYouTubeId(activeStage.video.youtubeId) ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-lg"
+                          onClick={handleStartGesture}
+                        >
+                          <Play size={17} aria-hidden="true" />
+                          <span>Play Video</span>
+                        </button>
+                        <a
+                          href={`https://www.youtube.com/watch?v=${encodeURIComponent(activeStage.video.youtubeId)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-secondary btn-lg"
+                        >
+                          <ExternalLink size={15} aria-hidden="true" />
+                          <span>Open on YouTube</span>
+                        </a>
+                      </>
+                    ) : (
+                      <p className="video-facade-privacy" role="alert">
+                        This video identifier is invalid. Skip to the next stage
+                        or finish the session.
+                      </p>
+                    )}
                   </div>
-                ) : null}
-              </div>
+                  <p className="video-facade-privacy">
+                    Privacy-enhanced embed (youtube-nocookie.com) loads only
+                    after you press play.
+                  </p>
+                </div>
+              ) : (
+                <div className="video-aspect">
+                  <div className="video-mount-host">
+                    <div ref={mountRef} className="video-mount" />
+                  </div>
+                  {playerError ? (
+                    <div className="video-loading-overlay" role="alert">
+                      <p className="video-facade-sub">{playerError}</p>
+                      {activeStage &&
+                      isSafeYouTubeId(activeStage.video.youtubeId) ? (
+                        <a
+                          href={`https://www.youtube.com/watch?v=${encodeURIComponent(activeStage.video.youtubeId)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-secondary btn-sm"
+                        >
+                          <ExternalLink size={13} aria-hidden="true" />
+                          <span>Open on YouTube</span>
+                        </a>
+                      ) : null}
+                    </div>
+                  ) : !playerReady ? (
+                    <div className="video-loading-overlay" role="status">
+                      <span className="pill pill-cypress">
+                        Loading player…
+                      </span>
+                      <p className="video-facade-privacy">
+                        Connecting to youtube-nocookie.com
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              )}
             </div>
 
             <div className="player-controls">
