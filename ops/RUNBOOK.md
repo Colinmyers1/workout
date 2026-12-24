@@ -123,15 +123,16 @@ Verify `pathfit.db` permissions remain `0600` (and exclude `~/Library/Applicatio
 
 ---
 
-## 6. Local Ollama (`qwen3.5:9b`)
+## 6. Local Ollama (`qwen3.5:9b`) & Coexisting with Reins
 
-1. Bind Ollama strictly to loopback and pull the 9B model (fits comfortably inside 16 GB unified memory):
+1. Bind Ollama to loopback and pull the 9B model (fits comfortably inside 16 GB unified memory), or select any already-installed model via `OLLAMA_MODEL` (supported automatically by `./ops/setup-mac.sh`):
 
    ```bash
    OLLAMA_HOST=127.0.0.1:11434 ollama pull qwen3.5:9b
    ```
 
-2. Confirm `lsof -nP -iTCP:11434 -sTCP:LISTEN` shows `127.0.0.1:11434`.
+2. Confirm `lsof -nP -iTCP:11434 -sTCP:LISTEN` shows `127.0.0.1:11434` (or `*:11434` / `0.0.0.0:11434` if sharing Ollama with an iPhone client like **Reins** over Tailscale IP).
+   - **If Reins connects over `Tailscale-IP:11434` and `127.0.0.1:11434` refuses connections:** keep Reins unchanged by either (a) binding Ollama to `127.0.0.1:11434` and forwarding port `11434` over Tailscale (`tailscale serve --bg --tcp 11434 tcp://127.0.0.1:11434`), or (b) binding `OLLAMA_HOST=0.0.0.0:11434` with macOS Firewall enabled. Run `npm run doctor` to verify both work together.
 3. PathFit calls Ollama in **zero-tool phrasing mode** only. If Ollama is stopped or unreachable, both Coach Chat and `scripts/pathfit-tick.ts` fall back cleanly to deterministic Stoic coaching copy.
 4. `scripts/pathfit-tick.ts` makes **zero LLM calls** on `five_min_nudge`, `daytime_sweep`, `last_call`, `night_prep`, rest days, and `wonDay` branches.
 

@@ -73,7 +73,24 @@ Requires **Node.js 22+**.
 
 Full step-by-step setup (Tailscale randomized naming before CT logs, `tailscale serve`, `lsof` loopback check, macOS Firewall, `pmset`, UPS, FileVault pre-boot safety, `age`-encrypted backups, quarterly restore drills, and 30-day rollback) lives in **[`ops/RUNBOOK.md`](ops/RUNBOOK.md)**.
 
-### High-Level Steps
+### One-Command Setup (Mac mini + Tailscale + Ollama)
+
+If Tailscale and Ollama are already set up on your Mac mini (including setups where an iPhone client such as **Reins** connects to Ollama over `Tailscale-IP:11434`):
+
+```bash
+./ops/setup-mac.sh
+```
+
+The installer auto-detects your Tailscale hostname/login, preserves any existing Tailscale Serve port 443 service (falling back to `:8443` if occupied) without touching port `11434`, detects installed Ollama models, builds and seeds SQLite outside the repo, installs and starts the `launchd` agents, configures tailnet-only `tailscale serve`, and runs `npm run doctor`.
+
+To verify health or test live Ollama replies anytime:
+
+```bash
+npm run doctor
+npm run doctor -- --test-llm
+```
+
+### Manual High-Level Steps
 
 1. Set a neutral randomized Tailscale domain (`tailXXXX.ts.net`) and node name (`node-01`) **before** running `tailscale serve --bg http://127.0.0.1:3000`.
 2. Build and seed the SQLite database under `~/Library/Application Support/PathFit/pathfit.db` (`chmod 600` in a `chmod 700` dir outside the repo and iCloud Drive).
@@ -146,4 +163,5 @@ npm run tick -- --slot morning_dispatch --now 2026-11-01T11:45:00Z --dry-run
 - `npm test` — run Vitest unit and integration test suites
 - `npm run seed` — idempotently seed starter YouTube catalog and `app_state`
 - `npm run tick` — run `scripts/pathfit-tick.ts` once
+- `npm run doctor` — inspect Node, SQLite, Ollama/Reins, Tailscale Serve, and loopback health (`--test-llm` for live inference)
 - `npm run db:push` — push Drizzle SQLite schema

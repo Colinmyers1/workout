@@ -18,7 +18,8 @@
     "test": "vitest run",
     "db:push": "drizzle-kit push",
     "seed": "tsx scripts/seed.ts",
-    "tick": "tsx scripts/pathfit-tick.ts"
+    "tick": "tsx scripts/pathfit-tick.ts",
+    "doctor": "tsx scripts/doctor.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.10.0",
