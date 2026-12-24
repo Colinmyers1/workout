@@ -90,13 +90,13 @@ try {
   const ipv4 = ips.find((x) => typeof x === "string" && x.startsWith("100.")) || ips.find((x) => typeof x === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(x)) || "";
   const uid = s.Self && s.Self.UserID !== undefined ? String(s.Self.UserID) : "";
   const login = (uid && s.User && s.User[uid] && typeof s.User[uid].LoginName === "string") ? s.User[uid].LoginName.trim().toLowerCase() : "";
-  console.log([state, dns, ipv4, login].join("\t"));
+  console.log([state, dns, ipv4, login].join("|"));
 } catch {
-  console.log("Error\t\t\t");
+  console.log("Error|||");
 }
 ')"
 
-IFS=$'\t' read -r TS_STATE TS_DNS TS_IPV4 TS_LOGIN <<< "${TS_PARSED}"
+IFS='|' read -r TS_STATE TS_DNS TS_IPV4 TS_LOGIN <<< "${TS_PARSED}"
 
 if [[ "${TS_STATE}" != "Running" || -z "${TS_DNS}" ]]; then
   echo "Error: Tailscale state is '${TS_STATE}' (DNS: '${TS_DNS:-none}')." >&2
@@ -146,10 +146,10 @@ try {
     }
   }
 } catch {}
-console.log([port443Other, port443Proxy, suggestedPort, funnelOn].join("\t"));
+console.log([port443Other, port443Proxy, suggestedPort, funnelOn].join("|"));
 ')"
 
-IFS=$'\t' read -r PORT443_OTHER PORT443_PROXY SUGGESTED_PORT FUNNEL_ON <<< "${SERVE_PARSED}"
+IFS='|' read -r PORT443_OTHER PORT443_PROXY SUGGESTED_PORT FUNNEL_ON <<< "${SERVE_PARSED}"
 
 if [[ "${FUNNEL_ON}" == "1" ]]; then
   echo ""
